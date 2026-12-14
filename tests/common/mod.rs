@@ -238,6 +238,7 @@ pub async fn start() -> Server {
         .route("/api/fs/list", post(list))
         .route("/api/fs/get", post(fs_get))
         .route("/api/fs/link", post(link))
+        .route("/api/fs/put", axum::routing::put(put_file))
         .route("/api/fs/remove", post(remove))
         .route("/files/{*path}", get(serve_file))
         .route("/d/{*path}", get(download))
@@ -450,6 +451,27 @@ async fn serve_file(
         }
         None => body.into_response(),
     }
+}
+
+async fn put_file(
+    State(fake): State<Arc<Fake>>,
+    headers: HeaderMap,
+    body: bytes::Bytes,
+) -> Response {
+    let path = percent_encoding::percent_decode(headers["file-path"].as_bytes())
+        .decode_utf8()
+        .unwrap();
+    if let Some(fault) = fake.take_fault("put", &path) {
+        return fault_response(fault);
+    }
+    if !fake.authorized(&headers) {
+        return code(401, "token is expired");
+    }
+    assert_eq!(headers["as-task"], "false");
+    assert_eq!(headers["overwrite"], "false");
+    assert_eq!(headers["content-type"], "application/octet-stream");
+    assert_eq!(&body[..], &[0, 255, 128]);
+    ok(Value::Null)
 }
 
 async fn remove(

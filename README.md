@@ -88,3 +88,28 @@ The tests run against an in-process fake OpenList server and need no network.
 ## License
 
 MIT
+
+### Small uploads from Python
+
+`Client::put_bytes` performs a synchronous (non-task) PUT with overwrite
+disabled. It shares the mutation budget with removals but never replays a
+PUT. Use a fresh listing and verify the bytes after a lost reply; the
+server's acknowledgement alone is not an integrity check.
+
+Build the optional Linux CPython 3.10+ extension with
+`cargo build --locked --release -p openlist-client-python`. Install
+`target/release/libopenlist_client.so` as `openlist_client.so` on the
+Python import path. It uses the existing OpenList login in memory:
+
+```python
+from openlist_client import Uploader
+
+upload = Uploader(base_url, token)
+upload.put_bytes(remote_path, data)
+```
+
+Share one uploader between threads. Calls release the GIL; at most two API
+requests are in flight, with the default mutation pace of one start per
+second. Transport failures, 408, 429 and 5xx raise `TimeoutError` for read-only
+reconciliation; definitive rejections raise
+`RuntimeError`. Do not automatically retry either.

@@ -307,6 +307,47 @@ impl Client {
             .await
     }
 
+    /// Uploads one in-memory file synchronously, requesting no overwrite.
+    /// Shares the mutation budget with removals. No retry, including on a
+    /// lost response: reconcile against the provider before proceeding.
+    ///
+    /// # Errors
+    /// Invalid destination, admission failure or a failed OpenList request.
+    /// Success acknowledges the PUT, not the provider's final content.
+    pub async fn put_bytes(&self, path: &str, data: bytes::Bytes) -> Result<(), Error> {
+        let path = path::normalize(path)?;
+        let (dir, _) =
+            path::split(&path).ok_or_else(|| Error::InvalidPath { path: path.clone() })?;
+        let inner = &self.inner;
+        let spec = inner.spec(RequestClass::Mutate, "api/fs/put", &path, false);
+        let mut budget = WaitBudget::new(inner.config.cooldown_budget);
+        let (token, _) = inner.token(&mut budget).await?;
+        let encoded =
+            percent_encoding::utf8_percent_encode(&path, percent_encoding::NON_ALPHANUMERIC);
+        let request = inner
+            .api
+            .put(inner.endpoint(&spec)?)
+            .header("Content-Type", "application/octet-stream")
+            .header("File-Path", encoded.to_string())
+            .header("As-Task", "false")
+            .header("Overwrite", "false")
+            .body(data);
+        let _invalidate = InvalidateOnDrop {
+            inner,
+            dir,
+            targets: std::slice::from_ref(&path),
+        };
+        let result = inner
+            .exchange::<serde::de::IgnoredAny>(&spec, token.as_deref(), request, &mut budget)
+            .await;
+        match &result {
+            Ok(_) => inner.admission.on_success(spec.class),
+            Err(e) if e.signals_throttle(spec.class) => inner.admission.on_throttle(spec.class),
+            _ => {}
+        }
+        result.map(drop)
+    }
+
     /// Deletes `names` from the directory `dir` with one `fs/remove` call.
     ///
     /// The request is paced on its own budget (`mutate_rate`) and sent once,
@@ -1069,13 +1110,26 @@ impl Inner {
         body: &B,
         budget: &mut WaitBudget,
     ) -> Result<T, Error> {
-        let path = spec.path;
-        let url = self
-            .base
+        let request = self.api.post(self.endpoint(spec)?).json(body);
+        self.exchange(spec, token, request, budget).await
+    }
+
+    fn endpoint(&self, spec: &CallSpec<'_>) -> Result<Url, Error> {
+        self.base
             .join(spec.endpoint)
-            .map_err(|_| Error::protocol(path, "cannot build the endpoint URL"))?;
+            .map_err(|_| Error::protocol(spec.path, "cannot build the endpoint URL"))
+    }
+
+    async fn exchange<T: DeserializeOwned>(
+        &self,
+        spec: &CallSpec<'_>,
+        token: Option<&str>,
+        request: reqwest::RequestBuilder,
+        budget: &mut WaitBudget,
+    ) -> Result<T, Error> {
+        let path = spec.path;
         let permit = self.admission.acquire(spec.class, budget).await?;
-        let mut request = self.api.post(url).timeout(spec.timeout).json(body);
+        let mut request = request.timeout(spec.timeout);
         if let Some(token) = token {
             request = request.header(AUTHORIZATION, token);
         }
