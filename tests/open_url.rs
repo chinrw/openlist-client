@@ -389,3 +389,125 @@ async fn error_for_status_classifies_a_provider_error_page() {
     assert!(error.is_retryable(), "{error:?}");
     assert!(!error.is_blocked());
 }
+
+#[tokio::test]
+async fn all_caller_credentials_are_stripped_cross_origin_and_stay_stripped_on_bounce_back() {
+    use reqwest::header::{AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION};
+
+    let server = start().await;
+    server.fake.put("/w", vec![file("a.mp3", 1)]);
+    // Use guest config so hop 0 keeps caller's Authorization instead of replacing it.
+    let client = Client::new(server.guest_config()).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, "Bearer caller-secret".parse().unwrap());
+    headers.insert(COOKIE, "session=1".parse().unwrap());
+    headers.insert(PROXY_AUTHORIZATION, "Basic abc".parse().unwrap());
+
+    let url: Url = format!("{}/back/w/a.mp3", server.url).parse().unwrap();
+    let transfer = client.open_url(&url, &headers).await.unwrap();
+    assert_eq!(body(transfer).await, "contents of /w/a.mp3");
+
+    let expected = [
+        ("/back/w/a.mp3".to_owned(), true),
+        ("/bounce/w/a.mp3".to_owned(), false),
+        ("/d/w/a.mp3".to_owned(), false),
+        ("/raw/w/a.mp3".to_owned(), false),
+    ];
+    assert_eq!(server.fake.auth_seen.lock().unwrap().as_slice(), expected);
+    assert_eq!(server.fake.cookie_seen.lock().unwrap().as_slice(), expected);
+    assert_eq!(
+        server.fake.proxy_auth_seen.lock().unwrap().as_slice(),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn same_origin_redirect_leaving_base_path_strips_openlist_token() {
+    let server = start().await;
+    server.fake.accept_token("settings-token");
+    *server.fake.away_target.lock().unwrap() = format!("{}/raw", server.url);
+    let mut config = server.token_config("settings-token");
+    config.url = format!("{}/openlist", server.url).parse().unwrap();
+    let client = Client::new(config).unwrap();
+
+    let url: Url = format!("{}/openlist/away/w/a.mp3", server.url)
+        .parse()
+        .unwrap();
+    let transfer = client.open_url(&url, &HeaderMap::new()).await.unwrap();
+    assert_eq!(body(transfer).await, "contents of /w/a.mp3");
+    assert_eq!(
+        server.fake.auth_seen.lock().unwrap().as_slice(),
+        [
+            ("/away/w/a.mp3".to_owned(), true),
+            ("/raw/w/a.mp3".to_owned(), false),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn redirect_loops_fail_for_both_open_url_and_open() {
+    let server = start().await;
+    server.fake.put("/w", vec![file("a.mp3", 1)]);
+    let client = server.client();
+
+    let url: Url = format!("{}/loop/w/a.mp3", server.fake.other_host())
+        .parse()
+        .unwrap();
+    let err = client.open_url(&url, &HeaderMap::new()).await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Protocol { message, .. } if message.contains("too many redirects")),
+        "{err:?}"
+    );
+
+    *server.fake.link_base.lock().unwrap() = Some(format!("{}/loop", server.fake.other_host()));
+    let err = client
+        .open("/w/a.mp3", &HeaderMap::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::Transport { retryable: false, message, .. } if message.contains("too many redirects")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn relative_redirect_lazy_login_and_error_for_status_on_304() {
+    let server = start().await;
+    server.fake.put("/w", vec![file("a.mp3", 1)]);
+    let client = server.client();
+
+    // Relative Location header is resolved against the redirecting URL.
+    let rel: Url = format!("{}/rel/w/a.mp3", server.fake.other_host())
+        .parse()
+        .unwrap();
+    let transfer = client.open_url(&rel, &HeaderMap::new()).await.unwrap();
+    assert_eq!(body(transfer).await, "contents of /w/a.mp3");
+    assert_eq!(server.fake.logins(), 0);
+
+    // First open_url to OpenList logs in lazily without a prior list().
+    let d_url: Url = format!("{}/d/w/a.mp3", server.url).parse().unwrap();
+    let transfer = client.open_url(&d_url, &HeaderMap::new()).await.unwrap();
+    assert_eq!(body(transfer).await, "contents of /w/a.mp3");
+    assert_eq!(server.fake.logins(), 1);
+    assert_eq!(
+        server.fake.auth_seen.lock().unwrap().as_slice(),
+        [
+            ("/raw/w/a.mp3".to_owned(), false),
+            ("/d/w/a.mp3".to_owned(), true),
+            ("/raw/w/a.mp3".to_owned(), false),
+        ]
+    );
+
+    // error_for_status rejects 304 as non-2xx.
+    let nm: Url = format!("{}/not-modified/w/a.mp3", server.url)
+        .parse()
+        .unwrap();
+    let err = client
+        .open_url(&nm, &HeaderMap::new())
+        .await
+        .unwrap()
+        .error_for_status()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Http { status: 304, .. }), "{err:?}");
+}

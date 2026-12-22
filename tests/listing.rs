@@ -576,3 +576,328 @@ async fn a_pause_beyond_the_budget_on_the_last_attempt_is_rate_limited() {
     assert!(matches!(error, Error::RateLimited), "{error:?}");
     assert_eq!(server.fake.hits("list", "/w"), 3);
 }
+
+#[tokio::test]
+async fn concurrent_initial_logins_share_one_request() {
+    let server = start().await;
+    for i in 0..6 {
+        server.fake.put(&format!("/d{i}"), vec![file("a", 1)]);
+    }
+    *server.fake.login_delay.lock().unwrap() = Duration::from_millis(60);
+    let client = server.client();
+
+    let paths: Vec<_> = (0..6).map(|i| format!("/d{i}")).collect();
+    for result in futures_util::future::join_all(paths.iter().map(|p| client.list(p))).await {
+        result.unwrap();
+    }
+    assert_eq!(server.fake.logins(), 1);
+    assert_eq!(server.fake.hits("login", "/"), 1);
+}
+
+#[tokio::test]
+async fn concurrent_expired_token_relogins_share_one_request() {
+    let server = start().await;
+    server.fake.put("/init", vec![]);
+    for i in 0..6 {
+        server.fake.put(&format!("/d{i}"), vec![file("a", 1)]);
+    }
+    let client = server.client();
+    client.list("/init").await.unwrap();
+    assert_eq!(server.fake.logins(), 1);
+
+    server.fake.expire_tokens();
+    *server.fake.login_delay.lock().unwrap() = Duration::from_millis(60);
+    let paths: Vec<_> = (0..6).map(|i| format!("/d{i}")).collect();
+    for result in futures_util::future::join_all(paths.iter().map(|p| client.list(p))).await {
+        result.unwrap();
+    }
+    assert_eq!(server.fake.logins(), 2);
+    assert_eq!(server.fake.hits("login", "/"), 2);
+}
+
+#[tokio::test]
+async fn concurrent_stat_miss_burst_on_stale_listing_relists_once() {
+    let server = start().await;
+    server.fake.put("/w", vec![file("a.mp3", 1)]);
+    let mut config = server.config();
+    config.stat_recheck_age = Duration::from_millis(50);
+    let client = Client::new(config).unwrap();
+
+    client.stat("/w/a.mp3").await.unwrap();
+    assert_eq!(server.fake.hits("list", "/w"), 1);
+
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    server
+        .fake
+        .put("/w", vec![file("a.mp3", 1), file("found.mp3", 5)]);
+    *server.fake.list_delay.lock().unwrap() = Duration::from_millis(60);
+
+    let miss_paths: Vec<_> = (0..7).map(|i| format!("/w/miss_{i}")).collect();
+    let (misses, found) = tokio::join!(
+        futures_util::future::join_all(miss_paths.iter().map(|p| client.stat(p))),
+        client.stat("/w/found.mp3"),
+    );
+    for result in misses {
+        assert!(matches!(result, Err(Error::NotFound { .. })), "{result:?}");
+    }
+    assert_eq!(found.unwrap().size, 5);
+    assert_eq!(
+        server.fake.hits("list", "/w"),
+        2,
+        "a concurrent miss burst costs at most one relist"
+    );
+
+    let missing_parent = client.stat("/gone/a").await.unwrap_err();
+    assert!(
+        matches!(missing_parent, Error::NotFound { .. }),
+        "{missing_parent:?}"
+    );
+    assert_eq!(missing_parent.kind(), ErrorKind::NotFound);
+}
+
+#[tokio::test]
+async fn pagination_and_protocol_anomalies_are_classified_safely() {
+    let server = start().await;
+    let client = server.client();
+
+    // per_page = 0 with mismatched content.len() vs total -> Incomplete.
+    server.fake.fault(
+        "list",
+        "/short",
+        Fault::Json(serde_json::json!({
+            "code": 200,
+            "message": "success",
+            "data": {
+                "content": [{"name": "a", "size": 1, "is_dir": false}],
+                "total": 2,
+                "provider": "Fake"
+            }
+        })),
+    );
+    let err = client.list("/short").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Incomplete {
+                got: 1,
+                total: 2,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    // content: null with total == 0 is a valid empty directory.
+    server.fake.fault(
+        "list",
+        "/null-empty",
+        Fault::Json(serde_json::json!({
+            "code": 200,
+            "message": "success",
+            "data": {"content": null, "total": 0, "provider": "Fake"}
+        })),
+    );
+    assert!(client.list("/null-empty").await.unwrap().entries.is_empty());
+
+    // content: null with total > 0 -> Incomplete.
+    server.fake.fault(
+        "list",
+        "/null-nonempty",
+        Fault::Json(serde_json::json!({
+            "code": 200,
+            "message": "success",
+            "data": {"content": null, "total": 2, "provider": "Fake"}
+        })),
+    );
+    let err = client.list("/null-nonempty").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Incomplete {
+                got: 0,
+                total: 2,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    // data: null on list -> Protocol.
+    server.fake.fault(
+        "list",
+        "/null-data",
+        Fault::Json(serde_json::json!({
+            "code": 200,
+            "message": "success",
+            "data": null
+        })),
+    );
+    let err = client.list("/null-data").await.unwrap_err();
+    assert!(matches!(err, Error::Protocol { .. }), "{err:?}");
+
+    // Malformed JSON -> Protocol without quoting secrets from the body.
+    server.fake.fault(
+        "list",
+        "/bad-json",
+        Fault::Raw200("{\"code\":200,\"secret\":\"hunter2\""),
+    );
+    let err = client.list("/bad-json").await.unwrap_err();
+    assert!(matches!(err, Error::Protocol { .. }), "{err:?}");
+    assert!(!err.to_string().contains("hunter2"));
+    assert!(!format!("{err:?}").contains("hunter2"));
+
+    // per_page > 0 with an empty page 2 -> Incomplete.
+    server.fake.put(
+        "/empty-p2",
+        (0..3).map(|i| file(&format!("{i}"), 1)).collect(),
+    );
+    *server.fake.empty_page.lock().unwrap() = Some(("/empty-p2".into(), 2));
+    let mut paged_config = server.config();
+    paged_config.per_page = 2;
+    let paged = Client::new(paged_config).unwrap();
+    let err = paged.list("/empty-p2").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Incomplete {
+                got: 2,
+                total: 3,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn chunked_oversized_response_without_content_length_is_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        let header_text = String::from_utf8_lossy(&head);
+        let content_length = header_text
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = vec![0; content_length];
+        let _ = socket.read_exact(&mut body).await;
+
+        let chunk = "x".repeat(400);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\n\
+             Content-Type: application/json\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n\
+             {:x}\r\n{chunk}\r\n\
+             {:x}\r\n{chunk}\r\n\
+             0\r\n\r\n",
+            chunk.len(),
+            chunk.len()
+        );
+        let _ = socket.write_all(reply.as_bytes()).await;
+    });
+
+    let mut config =
+        openlist_client::Config::with_token(format!("http://{addr}").parse().unwrap(), "tok");
+    config.max_response_bytes = 512;
+    let client = Client::new(config).unwrap();
+    let err = client.list("/w").await.unwrap_err();
+    assert!(
+        matches!(&err, Error::Protocol { message, .. } if message.contains("larger than")),
+        "{err:?}"
+    );
+    assert_eq!(err.kind(), ErrorKind::Unavailable);
+    server.abort();
+}
+
+#[tokio::test]
+async fn reverse_proxy_base_path_prefix_routes_all_api_calls() {
+    let server = start().await;
+    server.fake.put("/w", vec![file("a.mp3", 1)]);
+    let mut config = server.config();
+    config.url = format!("{}/openlist", server.url).parse().unwrap();
+    let client = Client::new(config).unwrap();
+
+    let listing = client.list("/w").await.unwrap();
+    assert_eq!(listing.entries.len(), 1);
+    client
+        .put_bytes("/w/b.bin", vec![1, 2, 3].into())
+        .await
+        .unwrap();
+    client.remove("/w", &["a.mp3".to_owned()]).await.unwrap();
+    assert_eq!(server.fake.logins(), 1);
+    assert_eq!(server.fake.hits("put", "/w/b.bin"), 1);
+    assert_eq!(server.fake.hits("remove", "/w"), 1);
+}
+
+#[tokio::test]
+async fn login_over_budget_pause_on_final_attempt_is_rate_limited() {
+    let server = start().await;
+    server.fake.put("/w", vec![]);
+    for fault in [
+        Fault::Status(500, None),
+        Fault::Status(500, None),
+        Fault::Status(503, Some("301")),
+    ] {
+        server.fake.fault("login", "/", fault);
+    }
+    let client = server.client();
+    let err = client.list("/w").await.unwrap_err();
+    assert!(matches!(err, Error::RateLimited), "{err:?}");
+    assert_eq!(server.fake.hits("login", "/"), 3);
+}
+
+#[tokio::test]
+async fn walk_partial_from_notifies_seed_and_deduplicates_ambiguous_and_full_walk_subdirs() {
+    let server = start().await;
+    server.fake.put(
+        "/lib",
+        vec![dir("dup"), file("dup", 1), file("dup", 2), dir("a")],
+    );
+    server.fake.put("/lib/dup", vec![file("hidden", 1)]);
+    server.fake.put("/lib/a", vec![file("ok", 1)]);
+    let client = server.client();
+
+    let seed = client.list("/lib").await.unwrap();
+    let mut seen = Vec::new();
+    let walk = client
+        .walk_partial_from(seed, |listing| seen.push(listing.path.clone()))
+        .await
+        .unwrap();
+    assert_eq!(seen[0], "/lib", "on_listing must see the seed listing");
+    assert!(seen.contains(&"/lib/a".to_owned()));
+    assert_eq!(walk.ambiguous, ["/lib/dup"]);
+    assert_eq!(server.fake.hits("list", "/lib/dup"), 0);
+    let paths: Vec<_> = walk.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["/lib/a", "/lib/a/ok"]);
+
+    // Full walk with duplicate subdirectory names lists the subdir only once.
+    server
+        .fake
+        .put("/dupdirs", vec![dir("sub"), dir("sub"), file("top", 1)]);
+    server.fake.put("/dupdirs/sub", vec![file("x", 1)]);
+    let found = client.walk("/dupdirs").await.unwrap();
+    let paths: Vec<_> = found.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/dupdirs/sub",
+            "/dupdirs/sub",
+            "/dupdirs/sub/x",
+            "/dupdirs/top"
+        ]
+    );
+    assert_eq!(server.fake.hits("list", "/dupdirs/sub"), 1);
+}

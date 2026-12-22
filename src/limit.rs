@@ -87,6 +87,11 @@ impl Pacer {
         Duration::from_secs_f64(self.rate.recip())
     }
 
+    /// How long until the next grant opens, without taking it.
+    pub(crate) fn delay(&self, now: Instant) -> Duration {
+        self.next.saturating_duration_since(now)
+    }
+
     /// Takes the next grant, or returns how long until one opens.
     pub(crate) fn reserve(&mut self, now: Instant) -> Result<(), Duration> {
         if now < self.next {
@@ -133,9 +138,13 @@ impl Window {
         self.size
     }
 
+    pub(crate) fn has_free(&self) -> bool {
+        self.in_flight < self.size
+    }
+
     /// Takes a place in the window if one is free.
     pub(crate) fn try_enter(&mut self) -> bool {
-        let free = self.in_flight < self.size;
+        let free = self.has_free();
         if free {
             self.in_flight += 1;
         }
@@ -146,10 +155,13 @@ impl Window {
         self.in_flight -= 1;
     }
 
-    pub(crate) fn on_success(&mut self) {
+    /// Records a success and returns whether the window grew.
+    pub(crate) fn on_success(&mut self) -> bool {
         if self.size < self.limit && self.streak.advance() {
             self.size += 1;
+            return true;
         }
+        false
     }
 
     pub(crate) fn on_throttle(&mut self) {
@@ -168,8 +180,11 @@ mod tests {
     fn pacer_spaces_grants_by_the_configured_rate() {
         let mut pacer = Pacer::new(2.0);
         let start = Instant::now();
+        assert_eq!(pacer.delay(start), Duration::ZERO);
         assert_eq!(pacer.reserve(start), Ok(()));
+        assert_eq!(pacer.delay(start + 100 * MS), 400 * MS);
         assert_eq!(pacer.reserve(start + 100 * MS), Err(400 * MS));
+        assert_eq!(pacer.delay(start + 500 * MS), Duration::ZERO);
         assert_eq!(pacer.reserve(start + 500 * MS), Ok(()));
     }
 
@@ -193,6 +208,7 @@ mod tests {
         let start = Instant::now();
         for _ in 0..3 {
             pacer.on_throttle(start);
+            assert_eq!(pacer.delay(start), Duration::ZERO);
             assert_eq!(pacer.reserve(start), Ok(()));
         }
         assert_eq!(pacer.rate(), f64::INFINITY);
@@ -233,14 +249,16 @@ mod tests {
         window.on_throttle();
         window.on_throttle();
         assert_eq!(window.size(), 1, "at least one request stays in flight");
-        for _ in 0..RECOVERY_STREAK {
-            window.on_success();
+        for _ in 0..RECOVERY_STREAK - 1 {
+            assert!(!window.on_success());
         }
+        assert!(window.on_success());
         assert_eq!(window.size(), 2);
         for _ in 0..RECOVERY_STREAK * 10 {
             window.on_success();
         }
         assert_eq!(window.size(), 4, "never above the configured limit");
+        assert!(!window.on_success());
     }
 
     #[test]
@@ -250,6 +268,76 @@ mod tests {
         assert!(window.try_enter());
         assert!(!window.try_enter());
         window.leave();
+        assert!(window.try_enter());
+    }
+
+    #[test]
+    fn partial_streak_resets_on_throttle_and_unthrottled_successes_do_not_bank() {
+        // Unthrottled successes must not bank streak credit before a throttle.
+        let mut pacer = Pacer::new(1.0);
+        for _ in 0..RECOVERY_STREAK - 1 {
+            pacer.on_success();
+        }
+        pacer.on_throttle(Instant::now());
+        pacer.on_success();
+        assert!((pacer.rate() - 0.5).abs() < 1e-9);
+
+        // Partial streak while throttled resets on another throttle.
+        for _ in 0..RECOVERY_STREAK - 2 {
+            pacer.on_success();
+        }
+        pacer.on_throttle(Instant::now());
+        let throttled = pacer.rate();
+        for _ in 0..RECOVERY_STREAK - 1 {
+            pacer.on_success();
+        }
+        assert!((pacer.rate() - throttled).abs() < 1e-9);
+        pacer.on_success();
+        assert!(pacer.rate() > throttled);
+
+        // Same invariants for Window.
+        let mut window = Window::new(4);
+        for _ in 0..RECOVERY_STREAK - 1 {
+            assert!(!window.on_success());
+        }
+        window.on_throttle();
+        assert_eq!(window.size(), 2);
+        assert!(!window.on_success());
+        assert_eq!(window.size(), 2);
+
+        for _ in 0..RECOVERY_STREAK - 2 {
+            assert!(!window.on_success());
+        }
+        window.on_throttle();
+        assert_eq!(window.size(), 1);
+        for _ in 0..RECOVERY_STREAK - 1 {
+            assert!(!window.on_success());
+        }
+        assert_eq!(window.size(), 1);
+        assert!(window.on_success());
+        assert_eq!(window.size(), 2);
+    }
+
+    #[test]
+    fn window_blocks_entries_while_in_flight_exceeds_shrunk_size() {
+        let mut window = Window::new(4);
+        for _ in 0..4 {
+            assert!(window.try_enter());
+        }
+        window.on_throttle();
+        assert_eq!(window.size(), 2);
+        assert!(!window.has_free());
+
+        window.leave(); // in_flight = 3
+        assert!(!window.has_free());
+        assert!(!window.try_enter());
+
+        window.leave(); // in_flight = 2
+        assert!(!window.has_free());
+        assert!(!window.try_enter());
+
+        window.leave(); // in_flight = 1 < 2
+        assert!(window.has_free());
         assert!(window.try_enter());
     }
 }

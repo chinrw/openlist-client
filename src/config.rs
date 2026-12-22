@@ -168,6 +168,9 @@ impl Config {
                 return fail("username is empty");
             }
             Auth::Token(token) if token.is_empty() => return fail("token is empty"),
+            Auth::Token(token) if reqwest::header::HeaderValue::from_str(token).is_err() => {
+                return fail("token is not a valid HTTP header value");
+            }
             _ => {}
         }
         // NaN fails the comparison. Infinity is allowed and means no pacing.
@@ -266,5 +269,46 @@ mod tests {
             password: "secret".into(),
         };
         assert!(bad.check().is_err());
+    }
+
+    #[test]
+    fn check_enforces_all_rate_capacity_url_and_token_boundaries() {
+        for bad_rate in [0.0, f64::NAN, -1.0, 0.0009] {
+            let mut bad = config();
+            bad.mutate_rate = bad_rate;
+            assert!(bad.check().is_err(), "mutate_rate={bad_rate}");
+            let mut bad = config();
+            bad.link_rate = bad_rate;
+            assert!(bad.check().is_err(), "link_rate={bad_rate}");
+        }
+        let mut min_ok = config();
+        min_ok.link_rate = 0.001;
+        min_ok.mutate_rate = 0.001;
+        assert!(min_ok.check().is_ok());
+
+        let mut bad = config();
+        bad.max_api_requests = 0;
+        assert!(bad.check().is_err());
+        let mut bad = config();
+        bad.max_transfers = 0;
+        assert!(bad.check().is_err());
+        let mut bad = config();
+        bad.listing_cache_capacity = 0;
+        assert!(bad.check().is_err());
+        let mut bad = config();
+        bad.link_cache_capacity = 0;
+        assert!(bad.check().is_err());
+        let mut bad = config();
+        bad.max_pending_links = 0;
+        assert!(bad.check().is_err());
+
+        let mut bad = config();
+        bad.url = "http://user@openlist.test".parse().unwrap();
+        assert!(bad.check().is_err());
+
+        for bad_token in ["tok\n", "tok\r", "tok\0"] {
+            let bad = Config::with_token("http://openlist.test".parse().unwrap(), bad_token);
+            assert!(bad.check().is_err(), "{bad_token:?}");
+        }
     }
 }
