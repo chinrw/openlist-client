@@ -36,6 +36,10 @@ pub enum Fault {
     Status(u16, Option<&'static str>),
     /// This HTTP status with this body.
     StatusBody(u16, &'static str),
+    /// HTTP 200 with an arbitrary JSON payload.
+    Json(Value),
+    /// HTTP 200 with a raw non-JSON body.
+    Raw200(&'static str),
 }
 
 #[derive(Clone)]
@@ -78,6 +82,8 @@ pub struct Fake {
     pub refresh_flags: Mutex<Vec<(String, u32, bool)>>,
     list_in_flight: AtomicUsize,
     pub list_peak: AtomicUsize,
+    /// Delay for every api/auth/login answer, to make login races observable.
+    pub login_delay: Mutex<Duration>,
     /// Delay for every fs/list answer, to make overlap observable.
     pub list_delay: Mutex<Duration>,
     /// Delay for every fs/link answer.
@@ -90,15 +96,24 @@ pub struct Fake {
     pub link_serial: AtomicUsize,
     /// Every request for this path and page answers HTTP 502.
     pub fail_page: Mutex<Option<(String, u32)>>,
+    /// Every request for this path and page answers an empty `content` with
+    /// the original `total`.
+    pub empty_page: Mutex<Option<(String, u32)>>,
     /// After page 1 of this path is served, the directory disappears.
     pub vanish_after_first_page: Mutex<Option<String>>,
     /// After page 1 of this path is served, one more entry appears.
     pub grow_after_first_page: Mutex<Option<String>>,
-    /// Whether each `/hop`, `/d` and `/raw` request carried an
+    /// Whether each `/hop`, `/d`, `/away` and `/raw` request carried an
     /// Authorization header, in order.
     pub auth_seen: Mutex<Vec<(String, bool)>>,
     /// Whether each of those requests carried a Cookie header, in order.
     pub cookie_seen: Mutex<Vec<(String, bool)>>,
+    /// Whether each of those requests carried a Proxy-Authorization header.
+    pub proxy_auth_seen: Mutex<Vec<(String, bool)>>,
+    /// Delay before fs/put answers.
+    pub put_delay: Mutex<Duration>,
+    /// `(decoded_path, body)` recorded for every successful fs/put.
+    pub put_bodies: Mutex<Vec<(String, Vec<u8>)>>,
     /// Delay before fs/remove answers.
     pub remove_delay: Mutex<Duration>,
     /// Delay before a provider host (`/raw`) answers.
@@ -186,6 +201,11 @@ impl Fake {
             .lock()
             .unwrap()
             .push((path.clone(), cookie));
+        let proxy_auth = headers.contains_key(header::PROXY_AUTHORIZATION);
+        self.proxy_auth_seen
+            .lock()
+            .unwrap()
+            .push((path.clone(), proxy_auth));
         let seen = headers.contains_key(header::AUTHORIZATION);
         self.auth_seen.lock().unwrap().push((path, seen));
     }
@@ -233,7 +253,7 @@ impl Server {
 
 pub async fn start() -> Server {
     let fake = Arc::new(Fake::default());
-    let app = Router::new()
+    let routes = Router::new()
         .route("/api/auth/login", post(login))
         .route("/api/fs/list", post(list))
         .route("/api/fs/get", post(fs_get))
@@ -248,6 +268,11 @@ pub async fn start() -> Server {
         .route("/not-modified/{*path}", get(not_modified))
         .route("/raw/{*path}", get(raw))
         .route("/away/{*path}", get(away))
+        .route("/rel/{*path}", get(rel_redirect))
+        .route("/loop/{*path}", get(redirect_loop));
+    let app = routes
+        .clone()
+        .nest("/openlist", routes)
         .with_state(Arc::clone(&fake));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -282,6 +307,8 @@ fn fault_response(fault: Fault) -> Response {
             }
             response
         }
+        Fault::Json(value) => Json(value).into_response(),
+        Fault::Raw200(body) => (StatusCode::OK, body).into_response(),
     }
 }
 
@@ -294,6 +321,10 @@ fn entry_json(file: &FakeFile) -> Value {
 }
 
 async fn login(State(fake): State<Arc<Fake>>, Json(body): Json<Value>) -> Response {
+    let delay = *fake.login_delay.lock().unwrap();
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     if let Some(fault) = fake.take_fault("login", "/") {
         return fault_response(fault);
     }
@@ -338,6 +369,12 @@ async fn list(
         return code(500, "failed get objs: failed get dir: object not found");
     };
     let total = entries.len();
+    if fake.empty_page.lock().unwrap().as_ref() == Some(&(path.clone(), page)) {
+        return ok(json!({
+            "content": [], "total": total, "readme": "", "header": "",
+            "write": true, "provider": "Fake"
+        }));
+    }
     let per_page = if per_page == 0 { usize::MAX } else { per_page };
     let start = (page as usize - 1).saturating_mul(per_page).min(total);
     let end = start.saturating_add(per_page).min(total);
@@ -366,6 +403,17 @@ async fn fs_get(
     }
     if !fake.authorized(&headers) {
         return code(401, "token is expired");
+    }
+    if path == "/" && fake.tree.lock().unwrap().contains_key("/") {
+        let root = FakeFile {
+            name: String::new(),
+            is_dir: true,
+            size: 0,
+            modified: "2024-05-01T20:00:00+08:00".into(),
+        };
+        let mut data = entry_json(&root);
+        data["raw_url"] = json!("");
+        return ok(data);
     }
     let Some(found) = find(&fake, &path) else {
         return code(500, "failed get obj: object not found");
@@ -461,6 +509,10 @@ async fn put_file(
     let path = percent_encoding::percent_decode(headers["file-path"].as_bytes())
         .decode_utf8()
         .unwrap();
+    let delay = *fake.put_delay.lock().unwrap();
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     if let Some(fault) = fake.take_fault("put", &path) {
         return fault_response(fault);
     }
@@ -470,7 +522,10 @@ async fn put_file(
     assert_eq!(headers["as-task"], "false");
     assert_eq!(headers["overwrite"], "false");
     assert_eq!(headers["content-type"], "application/octet-stream");
-    assert_eq!(&body[..], &[0, 255, 128]);
+    fake.put_bodies
+        .lock()
+        .unwrap()
+        .push((path.into_owned(), body.to_vec()));
     ok(Value::Null)
 }
 
@@ -554,8 +609,25 @@ async fn bounce(
 }
 
 /// Redirects to `away_target`, followed by the path.
-async fn away(State(fake): State<Arc<Fake>>, Path(path): Path<String>) -> Response {
+async fn away(
+    State(fake): State<Arc<Fake>>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    fake.note_auth(format!("/away/{path}"), &headers);
     let target = format!("{}/{path}", fake.away_target.lock().unwrap());
+    (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
+}
+
+/// Redirects with a relative Location header.
+async fn rel_redirect(Path(path): Path<String>) -> Response {
+    let target = format!("/raw/{path}");
+    (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
+}
+
+/// Redirects back to itself to test `MAX_REDIRECTS`.
+async fn redirect_loop(Path(path): Path<String>) -> Response {
+    let target = format!("/loop/{path}");
     (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
 }
 

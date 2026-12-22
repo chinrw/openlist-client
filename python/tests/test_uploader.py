@@ -4,6 +4,7 @@ import json
 import pathlib
 import socket
 import threading
+import time
 import unittest
 import urllib.parse
 
@@ -272,6 +273,115 @@ class UploaderTest(unittest.TestCase):
             self.assertFalse(worker.is_alive())
             self.assertEqual(errors, [])
         self.assertEqual(len(server.requests), 1)
+
+    def test_malformed_and_html_200_responses_raise_timeout_error_and_send_only_one_put(self):
+        cases = [
+            ("malformed_json_200", lambda _req: _http_response(200, "OK", b'{"code":200,')),
+            (
+                "html_200",
+                lambda _req: _http_response(200, "OK", "<html>proxy ok</html>", "text/html"),
+            ),
+            ("empty_body_200", lambda _req: _http_response(200, "OK", b"", "text/plain")),
+        ]
+
+        for name, handler in cases:
+            with self.subTest(case=name):
+                with _FakePutServer(handler) as server:
+                    uploader = Uploader(server.url, "secret-token")
+                    with self.assertRaises(TimeoutError) as ctx:
+                        uploader.put_bytes("/dir/file.bin", b"\x01\x02")
+                    self.assertIsInstance(ctx.exception, OSError)
+                    self.assertEqual(str(ctx.exception), "openlist_put_unconfirmed")
+                self.assertEqual(
+                    len(server.requests),
+                    1,
+                    f"{name}: protocol error on PUT must not retry",
+                )
+
+    def test_invalid_token_headers_and_url_credentials_raise_value_error(self):
+        bad_configs = [
+            ("token_newline", "http://127.0.0.1:5244", "secret-token\n"),
+            ("token_crlf", "http://127.0.0.1:5244", "secret\r\nX-Inject: 1"),
+            ("url_user_pass", "http://user:pass@127.0.0.1:5244", "secret-token"),
+            ("url_user_only", "http://user@127.0.0.1:5244", "secret-token"),
+        ]
+        for name, url, token in bad_configs:
+            with self.subTest(case=name):
+                with self.assertRaises(ValueError):
+                    Uploader(url, token)
+
+    def test_redirect_302_is_not_followed_and_raises_runtime_error(self):
+        def handler(_req):
+            return _http_response(
+                302,
+                "Found",
+                "",
+                "text/plain",
+                extra_headers={"Location": "/other"},
+            )
+
+        with _FakePutServer(handler) as server:
+            uploader = Uploader(server.url, "secret-token")
+            with self.assertRaises(RuntimeError) as ctx:
+                uploader.put_bytes("/dir/file.bin", b"data")
+            self.assertNotIsInstance(ctx.exception, OSError)
+            self.assertEqual(str(ctx.exception), "openlist_http_failed")
+        self.assertEqual(len(server.requests), 1)
+
+    def test_empty_payload_non_null_data_base_path_prefix_and_path_normalization(self):
+        with _FakePutServer(
+            lambda _req: _json_response(200, "success", {"task": {"id": "t1"}})
+        ) as server:
+            uploader = Uploader(f"{server.url}/openlist", "secret-token")
+            uploader.put_bytes("dir//sub/empty.bin", b"")
+
+        self.assertEqual(len(server.requests), 1)
+        req = server.requests[0]
+        self.assertEqual(req["method"], "PUT")
+        self.assertEqual(req["target"], "/openlist/api/fs/put")
+        self.assertEqual(
+            urllib.parse.unquote(req["headers"]["file-path"]),
+            "/dir/sub/empty.bin",
+        )
+        self.assertEqual(req["body"], b"")
+
+    def test_concurrent_multithreaded_puts_share_uploader_and_pacing(self):
+        errors = []
+        with _FakePutServer(lambda _req: _json_response(200)) as server:
+            uploader = Uploader(server.url, "secret-token")
+            barrier = threading.Barrier(2)
+
+            def run_upload(index):
+                try:
+                    barrier.wait(timeout=5.0)
+                    uploader.put_bytes(f"/dir/{index}.bin", bytes([index, index + 1]))
+                except BaseException as exc:  # pragma: no cover - surfaced below
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=run_upload, args=(i,)) for i in range(2)]
+            started = time.monotonic()
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10.0)
+                self.assertFalse(t.is_alive())
+            elapsed = time.monotonic() - started
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(server.requests), 2)
+        seen = {
+            urllib.parse.unquote(req["headers"]["file-path"]): req["body"]
+            for req in server.requests
+        }
+        self.assertEqual(
+            seen,
+            {"/dir/0.bin": b"\x00\x01", "/dir/1.bin": b"\x01\x02"},
+        )
+        self.assertGreaterEqual(
+            elapsed,
+            0.85,
+            f"shared Uploader should pace concurrent PUTs at ~1/s, elapsed={elapsed:.3f}s",
+        )
 
 
 if __name__ == "__main__":
