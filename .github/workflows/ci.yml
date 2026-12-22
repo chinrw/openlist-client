@@ -28,8 +28,9 @@ jobs:
         with:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --check
+      - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy -p openlist-client-python --lib --locked -- -D warnings
       - run: cargo doc --no-deps --locked
 
   test:
@@ -49,6 +50,24 @@ jobs:
       # Dev-dependencies add tokio features, so the tests alone can hide a
       # feature the library forgot to request.
       - run: cargo build --lib --locked
+
+  python:
+    # The extension targets Linux CPython 3.10+ (abi3) and is outside the
+    # workspace default-members built by the matrix above.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build --locked -p openlist-client-python
+      - run: |
+          ext_dir="$(mktemp -d)"
+          cp target/debug/libopenlist_client.so "$ext_dir/openlist_client.so"
+          PYTHONPATH="$ext_dir" python3 -m unittest discover -s python/tests -v
 
   msrv:
     runs-on: ubuntu-latest
