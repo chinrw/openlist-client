@@ -1,6 +1,7 @@
 //! What the client returns, and the wire shapes it parses them from.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     time::{Duration, Instant, SystemTime},
 };
@@ -57,7 +58,7 @@ impl Listing {
     /// times on change lets the caller skip the deep walk too.
     pub fn digest(&self) -> ListingDigest {
         let mut entries: Vec<&Entry> = self.entries.iter().collect();
-        entries.sort_by(|a, b| {
+        entries.sort_unstable_by(|a, b| {
             (a.name.as_bytes(), a.is_dir, a.size, a.modified).cmp(&(
                 b.name.as_bytes(),
                 b.is_dir,
@@ -172,8 +173,9 @@ impl PartialWalk {
     }
 }
 
-// The Debug output below leaves out signatures and the query strings of
-// signed links, so a value can be logged without handing out access.
+// The Debug output below leaves out signatures, userinfo, query strings and
+// fragments of signed links, so a value can be logged without handing out
+// access.
 
 impl std::fmt::Debug for Entry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -191,7 +193,7 @@ impl std::fmt::Debug for Entry {
 impl std::fmt::Debug for Link {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Link")
-            .field("url", &without_query(self.url.as_str()))
+            .field("url", &redact_url(self.url.as_str()).as_ref())
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("expires_at", &self.expires_at)
             .finish()
@@ -202,13 +204,29 @@ impl std::fmt::Debug for FileInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileInfo")
             .field("entry", &self.entry)
-            .field("raw_url", &without_query(&self.raw_url))
+            .field("raw_url", &redact_url(&self.raw_url).as_ref())
             .finish()
     }
 }
 
-fn without_query(url: &str) -> &str {
-    url.split_once('?').map_or(url, |(base, _)| base)
+fn redact_url(url: &str) -> Cow<'_, str> {
+    let base = url.split(['?', '#']).next().unwrap_or(url);
+    let Some(scheme_end) = base.find("://") else {
+        return Cow::Borrowed(base);
+    };
+    let after_scheme = scheme_end + 3;
+    let authority_end = base[after_scheme..]
+        .find('/')
+        .map_or(base.len(), |i| after_scheme + i);
+    let authority = &base[after_scheme..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return Cow::Borrowed(base);
+    };
+    let mut out = String::with_capacity(base.len() - at);
+    out.push_str(&base[..after_scheme]);
+    out.push_str(&authority[at + 1..]);
+    out.push_str(&base[authority_end..]);
+    Cow::Owned(out)
 }
 
 // Wire shapes, following OpenList's server/handles/fsread.go.
@@ -261,30 +279,81 @@ pub(crate) struct WireListing {
     pub provider: String,
 }
 
+/// Parses an RFC 3339 timestamp directly from the JSON slice without
+/// allocating a temporary `String`, deferring format errors to `into_entry`
+/// so the error message still carries the entry name.
+#[derive(Clone, Copy)]
+pub(crate) struct ParsedTime(Result<Option<SystemTime>, ()>);
+
+impl Default for ParsedTime {
+    fn default() -> Self {
+        Self(Ok(None))
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ParsedTime {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ParsedTime;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an RFC 3339 timestamp string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ParsedTime(parse_time(value)))
+            }
+        }
+
+        deserializer.deserialize_str(Visitor)
+    }
+}
+
 #[derive(Deserialize)]
 pub(crate) struct WireEntry {
     pub name: String,
     pub size: i64,
     pub is_dir: bool,
     #[serde(default)]
-    pub modified: String,
+    pub modified: ParsedTime,
     #[serde(default)]
     pub sign: String,
     #[serde(default)]
-    pub hash_info: Option<HashMap<String, String>>,
+    pub hash_info: Option<BTreeMap<String, String>>,
 }
 
 impl WireEntry {
-    pub(crate) fn into_entry(self, path: &str) -> Result<Entry, Error> {
+    /// Converts a listing entry whose parent directory is the normalized `dir`.
+    pub(crate) fn into_entry(self, dir: &str) -> Result<Entry, Error> {
         // A name that cannot be addressed fails the whole listing, so no
         // caller caches or digests an enumeration it cannot walk.
-        crate::path::join(path, &self.name)?;
+        crate::path::validate_child(dir, &self.name)?;
+        self.finish_entry(dir)
+    }
+
+    /// Converts the object returned by `fs/get` for normalized `path`.
+    /// Validates `name` against the parent directory and allows an empty
+    /// name for the root `"/"`.
+    pub(crate) fn into_file_entry(self, path: &str) -> Result<Entry, Error> {
+        match crate::path::split(path) {
+            Some((parent, _)) => crate::path::validate_child(parent, &self.name)?,
+            None if !self.name.is_empty() => crate::path::validate_child("/", &self.name)?,
+            None => {}
+        }
+        self.finish_entry(path)
+    }
+
+    fn finish_entry(self, error_path: &str) -> Result<Entry, Error> {
         Ok(Entry {
-            size: u64::try_from(self.size)
-                .map_err(|_| Error::protocol(path, format!("negative size for {:?}", self.name)))?,
-            modified: parse_time(&self.modified)
-                .map_err(|()| Error::protocol(path, format!("bad time for {:?}", self.name)))?,
-            hashes: self.hash_info.unwrap_or_default().into_iter().collect(),
+            size: u64::try_from(self.size).map_err(|_| {
+                Error::protocol(error_path, format!("negative size for {:?}", self.name))
+            })?,
+            modified: self.modified.0.map_err(|()| {
+                Error::protocol(error_path, format!("bad time for {:?}", self.name))
+            })?,
+            hashes: self.hash_info.unwrap_or_default(),
             name: self.name,
             is_dir: self.is_dir,
             sign: self.sign,
@@ -311,6 +380,9 @@ pub(crate) struct WireLink {
     pub expiration: Option<i64>,
 }
 
+/// Fallback cap when a provider's expiration duration overflows `Instant`.
+const MAX_LINK_EXPIRATION: Duration = Duration::from_secs(86_400);
+
 impl WireLink {
     pub(crate) fn into_link(self, path: &str, fetched_at: Instant) -> Result<Link, Error> {
         if self.url.is_empty() {
@@ -331,9 +403,12 @@ impl WireLink {
                 headers.append(name.clone(), value);
             }
         }
-        let expires_at = self
-            .expiration
-            .map(|nanos| fetched_at + Duration::from_nanos(u64::try_from(nanos).unwrap_or(0)));
+        let expires_at = self.expiration.and_then(|nanos| {
+            let dur = Duration::from_nanos(u64::try_from(nanos).unwrap_or(0));
+            fetched_at
+                .checked_add(dur)
+                .or_else(|| fetched_at.checked_add(MAX_LINK_EXPIRATION))
+        });
         Ok(Link {
             url,
             headers,
@@ -417,6 +492,52 @@ mod tests {
     }
 
     #[test]
+    fn digest_handles_epoch_pre_1970_nanos_duplicates_and_hex_boundaries() {
+        let epoch = listing(vec![Entry {
+            modified: Some(SystemTime::UNIX_EPOCH),
+            ..entry("a", 1, 0)
+        }]);
+        let no_time = listing(vec![Entry {
+            modified: None,
+            ..entry("a", 1, 0)
+        }]);
+        assert_ne!(epoch.digest(), no_time.digest());
+
+        let before = listing(vec![Entry {
+            modified: Some(SystemTime::UNIX_EPOCH - Duration::from_secs(1)),
+            ..entry("a", 1, 0)
+        }]);
+        let after = listing(vec![Entry {
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+            ..entry("a", 1, 0)
+        }]);
+        assert_ne!(before.digest(), after.digest());
+
+        let nano_a = listing(vec![Entry {
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(1)),
+            ..entry("a", 1, 0)
+        }]);
+        let nano_b = listing(vec![Entry {
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(2)),
+            ..entry("a", 1, 0)
+        }]);
+        assert_ne!(nano_a.digest(), nano_b.digest());
+
+        // Duplicate names: order-independent, and count matters.
+        let dup_ab = listing(vec![entry("dup", 1, 10), entry("dup", 2, 20)]);
+        let dup_ba = listing(vec![entry("dup", 2, 20), entry("dup", 1, 10)]);
+        assert_eq!(dup_ab.digest(), dup_ba.digest());
+        let two_same = listing(vec![entry("dup", 1, 10), entry("dup", 1, 10)]);
+        let one_same = listing(vec![entry("dup", 1, 10)]);
+        assert_ne!(two_same.digest(), one_same.digest());
+
+        let upper = epoch.digest().to_string().to_ascii_uppercase();
+        assert_eq!(ListingDigest::from_hex(&upper), Some(epoch.digest()));
+        // 32 two-byte UTF-8 chars = 64 bytes, not valid ASCII hex.
+        assert_eq!(ListingDigest::from_hex(&"é".repeat(32)), None);
+    }
+
+    #[test]
     fn digest_round_trips_through_hex() {
         let digest = listing(vec![entry("1.mp3", 10, 100)]).digest();
         let text = digest.to_string();
@@ -438,6 +559,48 @@ mod tests {
     }
 
     #[test]
+    fn wire_entry_validates_size_time_and_file_entry_paths() {
+        let neg: WireEntry = serde_json::from_value(serde_json::json!({
+            "name": "a.mp3",
+            "size": -1,
+            "is_dir": false,
+        }))
+        .unwrap();
+        assert!(matches!(neg.into_entry("/w"), Err(Error::Protocol { .. })));
+
+        let bad_time: WireEntry = serde_json::from_value(serde_json::json!({
+            "name": "a.mp3",
+            "size": 1,
+            "is_dir": false,
+            "modified": "yesterday",
+        }))
+        .unwrap();
+        assert!(matches!(
+            bad_time.into_entry("/w"),
+            Err(Error::Protocol { message, .. }) if message.contains("a.mp3")
+        ));
+
+        let root: WireEntry = serde_json::from_value(serde_json::json!({
+            "name": "",
+            "size": 0,
+            "is_dir": true,
+        }))
+        .unwrap();
+        assert!(root.into_file_entry("/").unwrap().is_dir);
+
+        let bad_child: WireEntry = serde_json::from_value(serde_json::json!({
+            "name": "..",
+            "size": 0,
+            "is_dir": false,
+        }))
+        .unwrap();
+        assert!(matches!(
+            bad_child.into_file_entry("/w/f.mp3"),
+            Err(Error::InvalidPath { path }) if path == "/w/.."
+        ));
+    }
+
+    #[test]
     fn link_parses_headers_and_expiration() {
         let wire: WireLink = serde_json::from_value(serde_json::json!({
             "url": "https://cdn.example/f?sig=1",
@@ -455,5 +618,101 @@ mod tests {
             serde_json::from_value(serde_json::json!({"url": "", "header": null})).unwrap();
         assert!(bare.into_link("/f", now).is_err());
         assert!(!format!("{link:?}").contains("sig=1"));
+    }
+
+    #[test]
+    fn link_rejects_bad_schemes_headers_and_handles_expiration_boundaries() {
+        let now = Instant::now();
+        for bad_url in ["file:///etc/passwd", "ftp://cdn.example/f", "not a url"] {
+            let wire: WireLink =
+                serde_json::from_value(serde_json::json!({"url": bad_url})).unwrap();
+            assert!(matches!(
+                wire.into_link("/f", now),
+                Err(Error::Protocol { .. })
+            ));
+        }
+        let bad_name: WireLink = serde_json::from_value(serde_json::json!({
+            "url": "https://cdn.example/f",
+            "header": {"bad name": ["v"]},
+        }))
+        .unwrap();
+        assert!(matches!(
+            bad_name.into_link("/f", now),
+            Err(Error::Protocol { .. })
+        ));
+
+        let bad_val: WireLink = serde_json::from_value(serde_json::json!({
+            "url": "https://cdn.example/f",
+            "header": {"X-Test": ["bad\nvalue"]},
+        }))
+        .unwrap();
+        assert!(matches!(
+            bad_val.into_link("/f", now),
+            Err(Error::Protocol { .. })
+        ));
+
+        // Lowercase alias, multi-value headers, 0, negative, and i64::MAX expiration.
+        let multi: WireLink = serde_json::from_value(serde_json::json!({
+            "url": "https://cdn.example/f",
+            "header": {"X-Multi": ["one", "two"]},
+            "expiration": 0i64,
+        }))
+        .unwrap();
+        let link = multi.into_link("/f", now).unwrap();
+        let values: Vec<_> = link
+            .headers
+            .get_all("x-multi")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(values, ["one", "two"]);
+        assert_eq!(link.expires_at, Some(now));
+
+        let neg: WireLink = serde_json::from_value(serde_json::json!({
+            "url": "https://cdn.example/f",
+            "expiration": -5i64,
+        }))
+        .unwrap();
+        assert_eq!(neg.into_link("/f", now).unwrap().expires_at, Some(now));
+
+        let huge: WireLink = serde_json::from_value(serde_json::json!({
+            "url": "https://cdn.example/f",
+            "Expiration": i64::MAX,
+        }))
+        .unwrap();
+        assert!(huge.into_link("/f", now).unwrap().expires_at.is_some());
+    }
+
+    #[test]
+    fn debug_redacts_userinfo_query_fragment_and_header_values() {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", HeaderValue::from_static("secret-hdr"));
+        let link = Link {
+            url: "https://user:pass@cdn.example:8443/path/user@name/f?sig=qs#frag-secret"
+                .parse()
+                .unwrap(),
+            headers,
+            expires_at: None,
+        };
+        let debug = format!("{link:?}");
+        assert!(!debug.contains("user:pass"), "{debug}");
+        assert!(!debug.contains("pass"), "{debug}");
+        assert!(!debug.contains("sig=qs"), "{debug}");
+        assert!(!debug.contains("frag-secret"), "{debug}");
+        assert!(!debug.contains("secret-hdr"), "{debug}");
+        assert!(
+            debug.contains("https://cdn.example:8443/path/user@name/f"),
+            "{debug}"
+        );
+
+        let info = FileInfo {
+            entry: entry("f", 1, 1),
+            raw_url: "https://admin:hunter2@cdn.example/f?token=abc#sec".into(),
+        };
+        let debug = format!("{info:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+        assert!(!debug.contains("token=abc"), "{debug}");
+        assert!(!debug.contains("#sec"), "{debug}");
+        assert!(debug.contains("https://cdn.example/f"), "{debug}");
     }
 }

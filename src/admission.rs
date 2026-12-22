@@ -47,9 +47,13 @@ pub(crate) struct Admission {
     /// transfer. It only holds back transfers, so a provider host cannot
     /// stop OpenList API calls.
     transfer_cooldown_until: Mutex<Instant>,
-    /// Wakes cooldown waiters when a pause is extended, so a call whose
-    /// budget no longer covers the pause fails at once.
+    /// Wakes API cooldown waiters and sleeping pacers when the client-wide
+    /// pause is extended, so a call whose budget no longer covers the pause
+    /// fails at once.
     cooldown_changed: Notify,
+    /// Wakes transfer cooldown waiters when either the client-wide pause or
+    /// the transfer pause is extended.
+    transfer_cooldown_changed: Notify,
     /// Wakes list requests waiting for a window place.
     window_changed: Notify,
 }
@@ -66,8 +70,14 @@ struct WindowPlace(Arc<Admission>);
 
 impl Drop for WindowPlace {
     fn drop(&mut self) {
-        self.0.window().leave();
-        self.0.window_changed.notify_waiters();
+        let has_free = {
+            let mut window = self.0.window();
+            window.leave();
+            window.has_free()
+        };
+        if has_free {
+            self.0.window_changed.notify_one();
+        }
     }
 }
 
@@ -102,6 +112,7 @@ impl Admission {
             cooldown_until: Mutex::new(Instant::now()),
             transfer_cooldown_until: Mutex::new(Instant::now()),
             cooldown_changed: Notify::new(),
+            transfer_cooldown_changed: Notify::new(),
             window_changed: Notify::new(),
         }
     }
@@ -148,18 +159,39 @@ impl Admission {
                         RequestClass::Mutate => &self.mutate_gate,
                         _ => &self.link_gate,
                     };
-                    // The slot is taken before the pacer grant, and both under
-                    // the gate, so grants cannot pile up while slots are full
-                    // and then fire together.
+                    // Wait out the pacer delay under the gate without holding a
+                    // shared API slot, so paced classes do not starve listings
+                    // or login while sleeping. Reserve the grant only after the
+                    // slot is held (still under the gate), so grants cannot
+                    // pile up while slots are full and then fire together.
                     let _gate = gate.lock().await;
-                    let slot = self.slot().await;
-                    loop {
-                        let reserved = self.pacer(class).reserve(Instant::now());
-                        match reserved {
-                            Ok(()) => break,
-                            Err(wait) => tokio::time::sleep(wait).await,
+                    let slot = loop {
+                        let notified = self.cooldown_changed.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        if !self.cooldown_left().is_zero() {
+                            break None;
                         }
-                    }
+                        let wait = self.pacer(class).delay(Instant::now());
+                        if !wait.is_zero() {
+                            tokio::select! {
+                                () = tokio::time::sleep(wait) => {}
+                                () = notified => {}
+                            }
+                            continue;
+                        }
+                        let slot = self.slot().await;
+                        if !self.cooldown_left().is_zero() {
+                            break None;
+                        }
+                        if self.pacer(class).reserve(Instant::now()).is_ok() {
+                            break Some(slot);
+                        }
+                        drop(slot);
+                    };
+                    let Some(slot) = slot else {
+                        continue;
+                    };
                     Permit {
                         _window: None,
                         _slot: slot,
@@ -222,7 +254,7 @@ impl Admission {
         &self,
         budget: &mut WaitBudget,
     ) -> Result<(), Error> {
-        wait_out(budget, &self.cooldown_changed, || {
+        wait_out(budget, &self.transfer_cooldown_changed, || {
             self.cooldown_left().max(self.transfer_cooldown_left())
         })
         .await
@@ -232,21 +264,32 @@ impl Admission {
     pub(crate) fn extend_cooldown(&self, delay: Duration) {
         // Anything past a day fails every budget anyway, and the cap keeps
         // the deadline from overflowing `Instant`.
-        extend(&self.cooldown_until, delay.min(Duration::from_secs(86_400)));
-        self.cooldown_changed.notify_waiters();
+        if extend(&self.cooldown_until, delay.min(Duration::from_secs(86_400))) {
+            self.cooldown_changed.notify_waiters();
+            self.transfer_cooldown_changed.notify_waiters();
+        }
     }
 
     /// Pauses new transfers for `delay`, at most five minutes, because the
     /// value comes from a provider host rather than from OpenList.
     pub(crate) fn extend_transfer_cooldown(&self, delay: Duration) {
-        extend(&self.transfer_cooldown_until, delay.min(MAX_TRANSFER_PAUSE));
-        self.cooldown_changed.notify_waiters();
+        if extend(&self.transfer_cooldown_until, delay.min(MAX_TRANSFER_PAUSE)) {
+            self.transfer_cooldown_changed.notify_waiters();
+        }
     }
 
     pub(crate) fn on_success(&self, class: RequestClass) {
         match class {
             RequestClass::Link | RequestClass::Mutate => self.pacer(class).on_success(),
-            RequestClass::List => self.window().on_success(),
+            RequestClass::List => {
+                let grew_free = {
+                    let mut window = self.window();
+                    window.on_success() && window.has_free()
+                };
+                if grew_free {
+                    self.window_changed.notify_one();
+                }
+            }
             RequestClass::Control => {}
         }
     }
@@ -291,9 +334,15 @@ async fn wait_out(
     }
 }
 
-fn extend(until: &Mutex<Instant>, delay: Duration) {
+fn extend(until: &Mutex<Instant>, delay: Duration) -> bool {
     let mut until = until.lock().expect("cooldown mutex poisoned");
-    *until = (*until).max(Instant::now() + delay);
+    let candidate = Instant::now() + delay;
+    if candidate > *until {
+        *until = candidate;
+        true
+    } else {
+        false
+    }
 }
 
 /// Parses `Retry-After` as seconds or an HTTP date.
@@ -312,6 +361,7 @@ pub(crate) fn retry_after(value: Option<&str>, now: SystemTime) -> Option<Durati
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::limit::RECOVERY_STREAK;
 
     #[tokio::test(start_paused = true)]
     async fn cooldown_beyond_the_budget_fails_without_waiting() {
@@ -339,6 +389,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn wait_budget_is_cumulative_across_cooldowns() {
+        let admission = Arc::new(Admission::new(4, 4, 1.0, 1.0));
+        let mut budget = WaitBudget::new(Duration::from_secs(5));
+        admission.extend_cooldown(Duration::from_secs(3));
+        drop(
+            admission
+                .acquire(RequestClass::Control, &mut budget)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(budget.remaining, Duration::from_secs(2));
+
+        admission.extend_cooldown(Duration::from_secs(3));
+        let start = Instant::now();
+        let result = admission.acquire(RequestClass::Control, &mut budget).await;
+        assert!(matches!(result, Err(Error::RateLimited)));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn link_grants_follow_the_rate() {
         let admission = Arc::new(Admission::new(8, 4, 2.0, 1.0));
         let mut budget = WaitBudget::new(Duration::ZERO);
@@ -352,6 +422,81 @@ mod tests {
             );
         }
         assert_eq!(start.elapsed(), Duration::from_secs(2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacer_sleep_does_not_hold_api_slot_and_wakes_on_cooldown() {
+        // Only 1 shared API slot: a link sleeping 10s for its pacer must not
+        // starve a listing or control call.
+        let admission = Arc::new(Admission::new(1, 1, 0.1, 1.0));
+        let mut budget = WaitBudget::new(Duration::from_secs(5));
+        drop(
+            admission
+                .acquire(RequestClass::Link, &mut budget)
+                .await
+                .unwrap(),
+        );
+
+        let waiting_link = {
+            let admission = Arc::clone(&admission);
+            tokio::spawn(async move {
+                let mut budget = WaitBudget::new(Duration::from_secs(5));
+                let result = admission.acquire(RequestClass::Link, &mut budget).await;
+                (result.map(|_| ()), Instant::now())
+            })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiting_link.is_finished());
+
+        // Control and List still take the sole slot immediately.
+        let before = Instant::now();
+        drop(
+            admission
+                .acquire(RequestClass::List, &mut budget)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(before.elapsed(), Duration::ZERO);
+
+        // Extending cooldown past the link's budget fails it immediately.
+        let extended_at = Instant::now();
+        admission.extend_cooldown(Duration::from_secs(60));
+        let (result, failed_at) = waiting_link.await.unwrap();
+        assert!(matches!(result, Err(Error::RateLimited)));
+        assert_eq!(failed_at, extended_at);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pacer_rechecks_after_mid_sleep_throttle() {
+        let admission = Arc::new(Admission::new(4, 4, 1.0, 1.0));
+        let mut budget = WaitBudget::new(Duration::ZERO);
+        drop(
+            admission
+                .acquire(RequestClass::Link, &mut budget)
+                .await
+                .unwrap(),
+        );
+
+        let start = Instant::now();
+        let next = {
+            let admission = Arc::clone(&admission);
+            tokio::spawn(async move {
+                let mut budget = WaitBudget::new(Duration::ZERO);
+                admission
+                    .acquire(RequestClass::Link, &mut budget)
+                    .await
+                    .unwrap();
+                Instant::now()
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Halves rate to 0.5/s (interval 2s) from t=0.5s -> next grant at t=2.5s.
+        admission.on_throttle(RequestClass::Link);
+        let admitted_at = next.await.unwrap();
+        assert_eq!(
+            admitted_at.duration_since(start),
+            Duration::from_millis(2500)
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -405,6 +550,40 @@ mod tests {
         assert!(!waiter.is_finished());
         drop(first);
         waiter.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn window_recovery_wakes_waiting_list_request_immediately() {
+        let admission = Arc::new(Admission::new(8, 2, 1.0, 1.0));
+        admission.on_throttle(RequestClass::List);
+        assert_eq!(admission.limits().list_window, 1);
+
+        let mut budget = WaitBudget::new(Duration::ZERO);
+        let _first = admission
+            .acquire(RequestClass::List, &mut budget)
+            .await
+            .unwrap();
+
+        let waiter = {
+            let admission = Arc::clone(&admission);
+            tokio::spawn(async move {
+                let mut budget = WaitBudget::new(Duration::ZERO);
+                admission
+                    .acquire(RequestClass::List, &mut budget)
+                    .await
+                    .map(|_| Instant::now())
+            })
+        };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!waiter.is_finished());
+
+        let recovered_at = Instant::now();
+        for _ in 0..RECOVERY_STREAK {
+            admission.on_success(RequestClass::List);
+        }
+        assert_eq!(admission.limits().list_window, 2);
+        let admitted_at = waiter.await.unwrap().unwrap();
+        assert_eq!(admitted_at, recovered_at);
     }
 
     #[tokio::test(start_paused = true)]
@@ -475,12 +654,54 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn transfer_cooldown_extension_wakes_transfers_without_failing_api_waiters() {
+        let admission = Arc::new(Admission::new(4, 4, 1.0, 1.0));
+        admission.extend_cooldown(Duration::from_secs(10));
+        let start = Instant::now();
+
+        let api_waiter = {
+            let admission = Arc::clone(&admission);
+            tokio::spawn(async move {
+                let mut budget = WaitBudget::new(Duration::from_secs(10));
+                admission
+                    .acquire(RequestClass::List, &mut budget)
+                    .await
+                    .map(|_| Instant::now())
+            })
+        };
+        let transfer_waiter = {
+            let admission = Arc::clone(&admission);
+            tokio::spawn(async move {
+                let mut budget = WaitBudget::new(Duration::from_secs(10));
+                let result = admission.wait_transfer_cooldown(&mut budget).await;
+                (result, Instant::now())
+            })
+        };
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let extended_at = Instant::now();
+        admission.extend_transfer_cooldown(Duration::from_secs(60));
+
+        let (transfer_res, transfer_at) = transfer_waiter.await.unwrap();
+        assert!(matches!(transfer_res, Err(Error::RateLimited)));
+        assert_eq!(transfer_at, extended_at);
+
+        let api_at = api_waiter.await.unwrap().unwrap();
+        assert_eq!(api_at.duration_since(start), Duration::from_secs(10));
+    }
+
     #[test]
     fn retry_after_accepts_seconds_and_dates() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         assert_eq!(retry_after(Some(" 7 "), now), Some(Duration::from_secs(7)));
+        assert_eq!(retry_after(Some("0"), now), Some(Duration::ZERO));
         let date = httpdate::fmt_http_date(now + Duration::from_secs(30));
         assert_eq!(retry_after(Some(&date), now), Some(Duration::from_secs(30)));
+        let past = httpdate::fmt_http_date(now - Duration::from_secs(30));
+        assert_eq!(retry_after(Some(&past), now), Some(Duration::ZERO));
+        assert_eq!(retry_after(Some("-5"), now), None);
+        assert_eq!(retry_after(Some(""), now), None);
         assert_eq!(retry_after(Some("soon"), now), None);
         assert_eq!(retry_after(None, now), None);
         assert_eq!(

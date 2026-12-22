@@ -15,7 +15,7 @@ publish = false
 
 [dependencies]
 bytes = "1"
-futures-util = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 httpdate = "1"
 percent-encoding = "2"
 # The ring backend of rustls builds without cmake, unlike aws-lc-rs.
@@ -26,9 +26,18 @@ sha2 = "0.10"
 thiserror = "2"
 time = { version = "0.3", features = ["parsing"] }
 tokio = { version = "1", features = ["macros", "net", "sync", "time"] }
-tracing = "0.1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 url = "2"
 
 [dev-dependencies]
-axum = { version = "0.8", features = ["macros"] }
+axum = "0.8"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
+
+# Shrinks the openlist-client-python cdylib (dead-stripping unused client paths);
+# Cargo ignores [profile.*] in dependency manifests so Rust consumers are unaffected.
+# Keep default panic = "unwind" because PyO3 relies on unwinding across FFI.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

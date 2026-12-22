@@ -48,7 +48,11 @@ impl Guard {
     pub(crate) fn new(openlist: &Url, local_links: bool) -> Self {
         Self {
             openlist: (!local_links).then(|| {
-                let host = openlist.host_str().unwrap_or_default().to_ascii_lowercase();
+                let host = openlist
+                    .host_str()
+                    .unwrap_or_default()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
                 (host, openlist.port_or_known_default())
             }),
         }
@@ -65,7 +69,7 @@ impl Guard {
         };
         let same_host = url
             .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case(openlist_host));
+            .is_some_and(|h| h.trim_end_matches('.').eq_ignore_ascii_case(openlist_host));
         if same_host && url.port_or_known_default() == *openlist_port {
             return true;
         }
@@ -87,8 +91,11 @@ impl Guard {
 }
 
 fn is_localhost(name: &str) -> bool {
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    name == "localhost" || name.ends_with(".localhost")
+    let name = name.trim_end_matches('.');
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case("localhost"))
 }
 
 /// Drops local addresses from every host but OpenList's.
@@ -99,7 +106,9 @@ pub(crate) struct Resolver {
 impl Resolve for Resolver {
     fn resolve(&self, name: Name) -> Resolving {
         let host = name.as_str().to_owned();
-        let trusted = host.eq_ignore_ascii_case(&self.openlist_host);
+        let trusted = host
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(&self.openlist_host);
         Box::pin(async move {
             let found: Vec<SocketAddr> =
                 tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
@@ -176,5 +185,28 @@ mod tests {
         let open = Guard::new(&"http://127.0.0.1:5244/".parse().unwrap(), true);
         assert!(open.allows(&"http://169.254.169.254/".parse().unwrap()));
         assert!(open.resolver().is_none());
+    }
+
+    #[test]
+    fn guard_handles_trailing_dots_subdomains_ipv6_and_case() {
+        let named = Guard::new(&"http://LOCALHOST.:5244/".parse().unwrap(), false);
+        assert!(named.allows(&"http://localhost:5244/d/file".parse().unwrap()));
+        assert!(named.allows(&"http://localhost.:5244/d/file".parse().unwrap()));
+        assert!(!named.allows(&"http://localhost.:6379/".parse().unwrap()));
+        assert!(!named.allows(&"http://LOCALHOST:6379/".parse().unwrap()));
+
+        let sub = Guard::new(&"http://sub.localhost:5244/".parse().unwrap(), false);
+        assert!(sub.allows(&"http://SUB.LOCALHOST.:5244/d/file".parse().unwrap()));
+        assert!(!sub.allows(&"http://sub.localhost.:6379/".parse().unwrap()));
+
+        let v6 = Guard::new(&"http://[::1]:5244/".parse().unwrap(), false);
+        assert!(v6.allows(&"http://[0:0::1]:5244/d/file".parse().unwrap()));
+        assert!(!v6.allows(&"http://[0:0::1]:6379/".parse().unwrap()));
+
+        assert!(is_localhost("localhost"));
+        assert!(is_localhost("LOCALHOST."));
+        assert!(is_localhost("sub.localhost."));
+        assert!(!is_localhost("notlocalhost"));
+        assert!(!is_localhost("localhost.example"));
     }
 }

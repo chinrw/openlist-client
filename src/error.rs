@@ -203,19 +203,36 @@ const ERROR_BODY_LIMIT: usize = 64 * 1024;
 
 /// Reads the start of an error response's body, for [`clean_body`].
 pub(crate) async fn error_prefix(response: &mut reqwest::Response) -> Vec<u8> {
-    let mut prefix = Vec::new();
+    let cap = response.content_length().map_or(0, |len| {
+        usize::try_from(len)
+            .unwrap_or(usize::MAX)
+            .min(ERROR_BODY_LIMIT)
+    });
+    let mut prefix = Vec::with_capacity(cap);
     while prefix.len() < ERROR_BODY_LIMIT {
         match response.chunk().await {
-            Ok(Some(chunk)) => prefix.extend_from_slice(&chunk),
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(ERROR_BODY_LIMIT - prefix.len());
+                prefix.extend_from_slice(&chunk[..take]);
+            }
             _ => break,
         }
     }
-    prefix.truncate(ERROR_BODY_LIMIT);
     prefix
 }
 
 fn has_marker(text: &str, markers: &[&str]) -> bool {
     markers.iter().any(|marker| text.contains(marker))
+}
+
+fn contains_url_scheme(text: &str) -> bool {
+    text.as_bytes()
+        .windows(7)
+        .any(|w| w.eq_ignore_ascii_case(b"http://"))
+        || text
+            .as_bytes()
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"https://"))
 }
 
 /// Keeps a bounded, single-line copy of an error body for logs.
@@ -224,24 +241,38 @@ pub(crate) fn clean_body(bytes: &[u8]) -> String {
     // Markup and line breaks can split a marker, as in
     // "object <b>not\nfound</b>", so the whole prefix is normalized before
     // it is cut and searched.
-    let text = collapse_whitespace(&strip_tags(&String::from_utf8_lossy(bytes)));
-    let mut out: String = text.chars().take(MAX_CHARS).collect();
-    out.truncate(out.trim_end().len());
+    let lossy = String::from_utf8_lossy(bytes);
+    let text = strip_and_collapse(&lossy);
+    let cut = text
+        .char_indices()
+        .nth(MAX_CHARS)
+        .map_or(text.len(), |(idx, _)| idx);
+    let truncated = cut < text.len();
+    let prefix = text[..cut].trim_end();
     // Error pages and driver messages sometimes quote a signed link, and
     // these strings end up in Debug output and logs.
-    let mut out = out
-        .split(' ')
-        .map(|word| {
-            if word.contains("http://") || word.contains("https://") {
-                "<url>"
-            } else {
-                word
+    let has_url = contains_url_scheme(prefix);
+    if !truncated && !has_url {
+        return text;
+    }
+    let mut out = if has_url {
+        let mut redacted = String::with_capacity(prefix.len());
+        for (i, word) in prefix.split(' ').enumerate() {
+            if i > 0 {
+                redacted.push(' ');
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+            if contains_url_scheme(word) {
+                redacted.push_str("<url>");
+            } else {
+                redacted.push_str(word);
+            }
+        }
+        redacted
+    } else {
+        prefix.to_owned()
+    };
     // Retries and throttling are decided on this text, so a marker past the
-    // cut is kept.
+    // cut (or inside a redacted word) is kept.
     let markers = THROTTLE_MARKERS
         .iter()
         .chain(PERMANENT_MARKERS)
@@ -255,13 +286,46 @@ pub(crate) fn clean_body(bytes: &[u8]) -> String {
     out
 }
 
-/// Turns every run of whitespace and control characters into one space and
-/// trims the ends. Control characters could inject terminal escapes into
-/// logs.
-fn collapse_whitespace(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+/// Drops closed HTML tags, comments and doctypes while collapsing runs of
+/// whitespace and control characters into single spaces in one pass.
+///
+/// An unclosed `<` (as in `"a<b: 违规内容"` or a tag cut off at
+/// `ERROR_BODY_LIMIT`) is kept literally instead of swallowing the suffix.
+/// Tags leave no space behind, so a marker split by inline markup, as in
+/// `"违规<i>内容</i>"`, is whole again.
+fn strip_and_collapse(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(4096));
     let mut last_space = true;
-    for ch in text.chars() {
+    let mut rest = text;
+    let mut maybe_has_gt = true;
+    let mut maybe_has_comment_end = true;
+    while let Some(ch) = rest.chars().next() {
+        if ch == '<' && maybe_has_gt {
+            let after_lt = &rest[1..];
+            if let Some(comment) = after_lt.strip_prefix("!--") {
+                if maybe_has_comment_end {
+                    if let Some(end) = comment.find("-->") {
+                        rest = &comment[end + 3..];
+                        continue;
+                    }
+                    maybe_has_comment_end = false;
+                }
+            } else if after_lt
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'))
+            {
+                match after_lt.find(['>', '<']) {
+                    Some(pos) if after_lt.as_bytes()[pos] == b'>' => {
+                        rest = &after_lt[pos + 1..];
+                        continue;
+                    }
+                    None => maybe_has_gt = false,
+                    Some(_) => {}
+                }
+            }
+        }
+        rest = &rest[ch.len_utf8()..];
         if ch.is_whitespace() || ch.is_control() {
             if !last_space {
                 out.push(' ');
@@ -272,31 +336,8 @@ fn collapse_whitespace(text: &str) -> String {
             last_space = false;
         }
     }
-    out.truncate(out.trim_end().len());
-    out
-}
-
-/// Drops every HTML tag, comment and doctype. A `<` that does not start one,
-/// as in "size 5 < 10", is kept. Tags leave no space behind, so a marker
-/// split by inline markup, as in "违规<i>内容</i>", is whole again.
-fn strip_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut in_tag = false;
-    while let Some(ch) = chars.next() {
-        if in_tag {
-            in_tag = ch != '>';
-            continue;
-        }
-        let opens_tag = ch == '<'
-            && chars
-                .peek()
-                .is_some_and(|next| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?'));
-        if opens_tag {
-            in_tag = true;
-        } else {
-            out.push(ch);
-        }
+    if last_space && !out.is_empty() {
+        out.pop();
     }
     out
 }
@@ -355,6 +396,25 @@ mod tests {
             assert!(!http(status, "").is_retryable(), "{status}");
         }
         assert!(!http(500, "failed link: object not found").is_retryable());
+    }
+
+    #[test]
+    fn non_500_api_codes_combined_markers_and_login_display() {
+        let api_502 = api(502, "bad gateway");
+        assert_eq!(api_502.kind(), ErrorKind::Unavailable);
+        assert!(!api_502.is_retryable());
+        assert!(!api_502.signals_throttle(RequestClass::Link));
+
+        let blocked_500 = http(500, "违规内容");
+        assert!(blocked_500.is_blocked());
+        assert!(!blocked_500.is_retryable());
+        assert!(!blocked_500.signals_throttle(RequestClass::Link));
+
+        let login = Error::Login {
+            code: 401,
+            message: "token=secret".into(),
+        };
+        assert!(!login.to_string().contains("secret"));
     }
 
     #[test]
@@ -424,5 +484,35 @@ mod tests {
         let mut long = vec![b'x'; 2000];
         long.extend_from_slice(b"\n<p>failed link: object\n  not found</p>");
         assert!(!http(500, &clean_body(&long)).is_retryable());
+    }
+
+    #[test]
+    fn clean_body_keeps_unclosed_angle_brackets_and_redacts_urls_case_insensitively() {
+        let unclosed_blocked = clean_body("a<b: 违规内容".as_bytes());
+        assert_eq!(unclosed_blocked, "a<b: 违规内容");
+        assert!(http(403, &unclosed_blocked).is_blocked());
+
+        let unclosed_throttle = clean_body(b"<open 770004");
+        assert_eq!(unclosed_throttle, "<open 770004");
+        assert!(http(500, &unclosed_throttle).signals_throttle(RequestClass::List));
+
+        let unclosed_before_tag = clean_body(b"a<b: 770004 <p>ok</p>");
+        assert_eq!(unclosed_before_tag, "a<b: 770004 ok");
+
+        let unclosed_comment = clean_body(b"<!-- cut off 770004");
+        assert_eq!(unclosed_comment, "<!-- cut off 770004");
+        assert_eq!(clean_body(b"<!-- hi <b> -->ok"), "ok");
+
+        assert_eq!(
+            clean_body(b"failed: HTTPS://cdn.example/f?sig=secret gone"),
+            "failed: <url> gone"
+        );
+        assert_eq!(
+            clean_body(b"failed: Http://cdn.example/f?sig=secret"),
+            "failed: <url>"
+        );
+        // A marker inside a redacted URL is still preserved.
+        let url_with_marker = clean_body(b"failed: HTTPS://cdn.example/770004");
+        assert_eq!(url_with_marker, "failed: <url> ... 770004");
     }
 }

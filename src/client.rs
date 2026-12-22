@@ -2,7 +2,10 @@
 
 use std::{
     collections::{HashSet, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -48,6 +51,61 @@ pub struct Client {
     inner: Arc<Inner>,
 }
 
+/// Cached listing paired with a lazily built sorted index for `Client::stat`
+/// lookups on large directories.
+struct CachedListing {
+    listing: Arc<Listing>,
+    stat_hits: AtomicUsize,
+    /// Indices into `listing.entries` sorted by `(&entry.name, idx)`, so
+    /// binary search always finds the first matching entry.
+    index: OnceLock<Box<[u32]>>,
+}
+
+impl CachedListing {
+    fn new(listing: Listing) -> Arc<Self> {
+        Arc::new(Self {
+            listing: Arc::new(listing),
+            stat_hits: AtomicUsize::new(0),
+            index: OnceLock::new(),
+        })
+    }
+
+    fn find(&self, name: &str) -> Option<&Entry> {
+        const INDEX_THRESHOLD: usize = 64;
+        let entries = &self.listing.entries;
+        if entries.len() < INDEX_THRESHOLD {
+            return self.listing.find(name);
+        }
+        let Ok(len) = u32::try_from(entries.len()) else {
+            return self.listing.find(name);
+        };
+        if let Some(index) = self.index.get() {
+            return lookup_indexed(entries, index, name);
+        }
+        if self.stat_hits.fetch_add(1, Ordering::Relaxed) == 0 {
+            return self.listing.find(name);
+        }
+        let index = self.index.get_or_init(|| {
+            let mut order: Vec<u32> = (0..len).collect();
+            order.sort_unstable_by(|&a, &b| {
+                entries[a as usize]
+                    .name
+                    .cmp(&entries[b as usize].name)
+                    .then_with(|| a.cmp(&b))
+            });
+            order.into_boxed_slice()
+        });
+        lookup_indexed(entries, index, name)
+    }
+}
+
+fn lookup_indexed<'a>(entries: &'a [Entry], index: &[u32], name: &str) -> Option<&'a Entry> {
+    let pos = index.partition_point(|&i| entries[i as usize].name.as_str() < name);
+    let &idx = index.get(pos)?;
+    let entry = &entries[idx as usize];
+    (entry.name == name).then_some(entry)
+}
+
 struct Inner {
     config: Config,
     /// `config.url` with a trailing slash, so endpoints join below it.
@@ -64,7 +122,7 @@ struct Inner {
     token: Mutex<TokenState>,
     /// Lets one task log in while the others wait for its token.
     login_lock: AsyncMutex<()>,
-    listings: Arc<Cache<Arc<Listing>>>,
+    listings: Arc<Cache<Arc<CachedListing>>>,
     links: Arc<Cache<Link>>,
 }
 
@@ -183,17 +241,32 @@ impl Client {
     /// [`Error::NotFound`] when OpenList says the directory does not exist,
     /// and any other request failure.
     pub async fn list(&self, path: &str) -> Result<Arc<Listing>, Error> {
-        let path = path::normalize(path)?;
-        let inner = Arc::clone(&self.inner);
-        let ttl = inner.config.listing_ttl;
-        let key = path.clone();
-        self.inner
+        let path = path::normalize_cow(path)?;
+        self.list_normalized(&path).await
+    }
+
+    async fn list_cached_normalized(&self, path: &str) -> Result<Arc<CachedListing>, Error> {
+        let inner = &self.inner;
+        inner
             .listings
-            .get_or_fetch(&path, async move {
-                let listing = inner.fetch_listing(&key, false).await?;
-                Ok((Arc::new(listing), ttl))
+            .get_or_fetch(path, || {
+                let inner = Arc::clone(inner);
+                let key = path.to_owned();
+                let ttl = inner.config.listing_ttl;
+                async move {
+                    let listing = inner.fetch_listing(&key, false).await?;
+                    Ok((CachedListing::new(listing), ttl))
+                }
             })
             .await
+    }
+
+    async fn list_normalized(&self, path: &str) -> Result<Arc<Listing>, Error> {
+        let cached = self.list_cached_normalized(path).await?;
+        Ok(match Arc::try_unwrap(cached) {
+            Ok(owned) => owned.listing,
+            Err(shared) => Arc::clone(&shared.listing),
+        })
     }
 
     /// Makes OpenList list the directory from the provider again, and
@@ -204,19 +277,26 @@ impl Client {
     /// As [`Client::list`]. OpenList also refuses a refresh with code 403
     /// when the account lacks write permission there.
     pub async fn refresh(&self, path: &str) -> Result<Arc<Listing>, Error> {
-        let path = path::normalize(path)?;
-        let inner = Arc::clone(&self.inner);
-        let ttl = inner.config.listing_ttl;
-        let key = path.clone();
+        let path = path::normalize_cow(path)?;
+        let inner = &self.inner;
         // Through the cache, so an invalidation while the refresh runs keeps
         // its result from being stored.
-        self.inner
+        let cached = inner
             .listings
-            .fetch_fresh(&path, async move {
-                let listing = inner.fetch_listing(&key, true).await?;
-                Ok((Arc::new(listing), ttl))
+            .fetch_fresh(&path, || {
+                let inner = Arc::clone(inner);
+                let key = path.as_ref().to_owned();
+                let ttl = inner.config.listing_ttl;
+                async move {
+                    let listing = inner.fetch_listing(&key, true).await?;
+                    Ok((CachedListing::new(listing), ttl))
+                }
             })
-            .await
+            .await?;
+        Ok(match Arc::try_unwrap(cached) {
+            Ok(owned) => owned.listing,
+            Err(shared) => Arc::clone(&shared.listing),
+        })
     }
 
     /// Looks an object up in its parent's listing instead of calling
@@ -229,7 +309,7 @@ impl Client {
     /// # Errors
     /// [`Error::NotFound`] when neither the parent nor the name exists.
     pub async fn stat(&self, path: &str) -> Result<Entry, Error> {
-        let path = path::normalize(path)?;
+        let path = path::normalize_cow(path)?;
         let Some((parent, name)) = path::split(&path) else {
             return Ok(Entry {
                 name: String::new(),
@@ -240,21 +320,23 @@ impl Client {
                 hashes: Default::default(),
             });
         };
-        let listing = self.list(parent).await?;
-        if let Some(entry) = listing.find(name) {
+        let cached = self.list_cached_normalized(parent).await?;
+        if let Some(entry) = cached.find(name) {
             return Ok(entry.clone());
         }
-        if listing.fetched_at.elapsed() >= self.inner.config.stat_recheck_age {
+        if cached.listing.fetched_at.elapsed() >= self.inner.config.stat_recheck_age {
             // Only this listing is dropped, so a newer one or a fetch in
             // flight from another caller is kept and shared.
             self.inner
                 .listings
-                .remove_if(parent, |cached| Arc::ptr_eq(cached, &listing));
-            if let Some(entry) = self.list(parent).await?.find(name) {
+                .remove_if(parent, |other| Arc::ptr_eq(&other.listing, &cached.listing));
+            if let Some(entry) = self.list_cached_normalized(parent).await?.find(name) {
                 return Ok(entry.clone());
             }
         }
-        Err(Error::NotFound { path })
+        Err(Error::NotFound {
+            path: path.into_owned(),
+        })
     }
 
     /// Calls `fs/get`. Paced like [`Client::link`], because OpenList asks the
@@ -264,7 +346,7 @@ impl Client {
     /// [`Error::NotFound`] when the object does not exist, and any other
     /// request failure.
     pub async fn get(&self, path: &str) -> Result<FileInfo, Error> {
-        let path = path::normalize(path)?;
+        let path = path::normalize_cow(path)?;
         let spec = self
             .inner
             .spec(RequestClass::Link, "api/fs/get", &path, true);
@@ -274,7 +356,7 @@ impl Client {
         };
         let wire: WireFileInfo = self.inner.call(&spec, &body).await?;
         Ok(FileInfo {
-            entry: wire.entry.into_entry(&path)?,
+            entry: wire.entry.into_file_entry(&path)?,
             raw_url: wire.raw_url,
         })
     }
@@ -291,18 +373,21 @@ impl Client {
     /// [`Error::NotFound`] when the file does not exist, and any other
     /// request failure.
     pub async fn link(&self, path: &str) -> Result<Link, Error> {
-        let path = path::normalize(path)?;
-        let inner = Arc::clone(&self.inner);
-        let key = path.clone();
-        self.inner
+        let path = path::normalize_cow(path)?;
+        let inner = &self.inner;
+        inner
             .links
-            .get_or_fetch(&path, async move {
-                let link = inner.fetch_link(&key).await?;
-                let mut ttl = inner.config.link_ttl;
-                if let Some(expires_at) = link.expires_at {
-                    ttl = ttl.min(expires_at.saturating_duration_since(Instant::now()));
+            .get_or_fetch(&path, || {
+                let inner = Arc::clone(inner);
+                let key = path.as_ref().to_owned();
+                async move {
+                    let link = inner.fetch_link(&key).await?;
+                    let mut ttl = inner.config.link_ttl;
+                    if let Some(expires_at) = link.expires_at {
+                        ttl = ttl.min(expires_at.saturating_duration_since(Instant::now()));
+                    }
+                    Ok((link, ttl))
                 }
-                Ok((link, ttl))
             })
             .await
     }
@@ -315,37 +400,67 @@ impl Client {
     /// Invalid destination, admission failure or a failed OpenList request.
     /// Success acknowledges the PUT, not the provider's final content.
     pub async fn put_bytes(&self, path: &str, data: bytes::Bytes) -> Result<(), Error> {
-        let path = path::normalize(path)?;
-        let (dir, _) =
-            path::split(&path).ok_or_else(|| Error::InvalidPath { path: path.clone() })?;
+        let path = path::normalize_cow(path)?;
+        let (dir, name) = path::split(&path).ok_or_else(|| Error::InvalidPath {
+            path: path.as_ref().to_owned(),
+        })?;
         let inner = &self.inner;
         let spec = inner.spec(RequestClass::Mutate, "api/fs/put", &path, false);
-        let mut budget = WaitBudget::new(inner.config.cooldown_budget);
-        let (token, _) = inner.token(&mut budget).await?;
+        let endpoint = inner.endpoint(&spec)?;
         let encoded =
-            percent_encoding::utf8_percent_encode(&path, percent_encoding::NON_ALPHANUMERIC);
-        let request = inner
-            .api
-            .put(inner.endpoint(&spec)?)
-            .header("Content-Type", "application/octet-stream")
-            .header("File-Path", encoded.to_string())
-            .header("As-Task", "false")
-            .header("Overwrite", "false")
-            .body(data);
+            percent_encoding::utf8_percent_encode(&path, percent_encoding::NON_ALPHANUMERIC)
+                .to_string();
+        let mut budget = WaitBudget::new(inner.config.cooldown_budget);
         let _invalidate = InvalidateOnDrop {
             inner,
             dir,
-            targets: std::slice::from_ref(&path),
+            names: std::slice::from_ref(&name),
         };
-        let result = inner
-            .exchange::<serde::de::IgnoredAny>(&spec, token.as_deref(), request, &mut budget)
-            .await;
-        match &result {
-            Ok(_) => inner.admission.on_success(spec.class),
-            Err(e) if e.signals_throttle(spec.class) => inner.admission.on_throttle(spec.class),
-            _ => {}
+        let mut logged_in_again = false;
+        let mut throttled = false;
+        loop {
+            let (token, generation) = inner.token(&mut budget).await?;
+            let request = inner
+                .api
+                .put(endpoint.clone())
+                .header("Content-Type", "application/octet-stream")
+                .header("File-Path", &encoded)
+                .header("As-Task", "false")
+                .header("Overwrite", "false")
+                .body(data.clone());
+            let error = match inner
+                .exchange::<serde::de::IgnoredAny>(&spec, token.as_deref(), request, &mut budget)
+                .await
+            {
+                Ok(_) => {
+                    inner.admission.on_success(spec.class);
+                    return Ok(());
+                }
+                Err(error) => error,
+            };
+            if !throttled && error.signals_throttle(spec.class) {
+                throttled = true;
+                inner.admission.on_throttle(spec.class);
+                warn!(
+                    path = spec.path,
+                    endpoint = spec.endpoint,
+                    limits = ?inner.admission.limits(),
+                    "provider is throttling, slowing down"
+                );
+            }
+            // A rejected token means OpenList never ran the PUT, so re-login
+            // once under Auth::Password (or fail with Error::Login for fixed
+            // token / guest), matching `remove()`.
+            if error.is_auth_expired() && !logged_in_again {
+                logged_in_again = true;
+                inner.login_again(generation, &mut budget).await?;
+                continue;
+            }
+            if !budget.covers(inner.admission.cooldown_left()) {
+                return Err(Error::RateLimited);
+            }
+            return Err(error);
         }
-        result.map(drop)
     }
 
     /// Deletes `names` from the directory `dir` with one `fs/remove` call.
@@ -362,11 +477,10 @@ impl Client {
     /// [`Error::Api`] or [`Error::Http`] rejection may still have had partial
     /// effects.
     pub async fn remove(&self, dir: &str, names: &[String]) -> Result<(), Error> {
-        let dir = path::normalize(dir)?;
-        let targets = names
-            .iter()
-            .map(|name| path::join(&dir, name))
-            .collect::<Result<Vec<_>, _>>()?;
+        let dir = path::normalize_cow(dir)?;
+        for name in names {
+            path::validate_child(&dir, name)?;
+        }
         if names.is_empty() {
             return Ok(());
         }
@@ -379,7 +493,7 @@ impl Client {
         let _invalidate = InvalidateOnDrop {
             inner: &self.inner,
             dir: &dir,
-            targets: &targets,
+            names,
         };
         self.inner
             .call::<_, serde::de::IgnoredAny>(&spec, &body)
@@ -389,14 +503,14 @@ impl Client {
 
     /// Forgets a cached link, for example after the provider rejected it.
     pub fn invalidate_link(&self, path: &str) {
-        if let Ok(path) = path::normalize(path) {
+        if let Ok(path) = path::normalize_cow(path) {
             self.inner.links.invalidate(&path);
         }
     }
 
     /// Forgets a cached listing, for example after a write.
     pub fn invalidate_listing(&self, path: &str) {
-        if let Ok(path) = path::normalize(path) {
+        if let Ok(path) = path::normalize_cow(path) {
             self.inner.listings.invalidate(&path);
         }
     }
@@ -471,7 +585,6 @@ impl Client {
         mut on_listing: impl FnMut(&Listing),
         partial: bool,
     ) -> Result<PartialWalk, Error> {
-        let mut visited = HashSet::from([root.clone()]);
         let mut queue = VecDeque::new();
         let mut walk = PartialWalk::default();
         // The queue is passed in because the loop below also drains it.
@@ -480,12 +593,8 @@ impl Client {
                 let error = match listing {
                     Ok(listing) => {
                         on_listing(&listing);
-                        match collect(&listing, queue, &mut visited, partial) {
-                            Ok((entries, ambiguous)) => {
-                                walk.entries.extend(entries);
-                                walk.ambiguous.extend(ambiguous);
-                                return Ok(());
-                            }
+                        match collect_into(listing, &mut walk, queue, partial) {
+                            Ok(()) => return Ok(()),
                             Err(error) => error,
                         }
                     }
@@ -509,7 +618,7 @@ impl Client {
                 };
                 let client = self.clone();
                 in_flight.push(async move {
-                    let listing = client.list(&dir).await;
+                    let listing = client.list_normalized(&dir).await;
                     (dir, listing)
                 });
             }
@@ -531,36 +640,45 @@ impl Client {
     ///
     /// When the provider answers 401, 403 or 404 the link has probably
     /// expired: the link is fetched again and the file opened once more.
-    /// Transfers are not paced. Only `max_transfers` limits them.
+    /// Permanent rejections (blocked content or a missing object) fail at
+    /// once without a second `fs/link`. Transfers are not paced. Only
+    /// `max_transfers` limits them.
     ///
     /// # Errors
-    /// [`Error::Http`] when the second attempt is still rejected, and any
-    /// failure of [`Client::link`] or the connection.
+    /// [`Error::Http`] when the provider rejects the transfer permanently or
+    /// on the second attempt, and any failure of [`Client::link`] or the
+    /// connection.
     pub async fn open(&self, path: &str, headers: &HeaderMap) -> Result<Transfer, Error> {
-        let path = path::normalize(path)?;
+        let path = path::normalize_cow(path)?;
         let link = self.link(&path).await?;
         let transfer = self.inner.fetch_file(&path, &link, headers).await?;
         if !link_rejected(transfer.status()) {
             return Ok(transfer);
         }
-        drop(transfer);
-        debug!(path, "provider rejected a cached link, fetching a new one");
+        let error = match transfer.error_for_status().await {
+            Err(error) => error,
+            Ok(_) => unreachable!("rejected status is never 2xx"),
+        };
         // Another request may already have replaced the link.
         self.inner
             .links
             .remove_if(&path, |cached| cached.url == link.url);
+        if error.is_blocked()
+            || matches!(&error, Error::Http { body, .. } if body.contains(NOT_FOUND_MARKER))
+        {
+            return Err(error);
+        }
+        debug!(path = %path, "provider rejected a cached link, fetching a new one");
         let link = self.link(&path).await?;
         let transfer = self.inner.fetch_file(&path, &link, headers).await?;
-        let status = transfer.status();
-        if link_rejected(status) {
+        if link_rejected(transfer.status()) {
             self.inner
                 .links
                 .remove_if(&path, |cached| cached.url == link.url);
-            return Err(Error::Http {
-                status: status.as_u16(),
-                path,
-                body: String::new(),
-            });
+            return match transfer.error_for_status().await {
+                Err(error) => Err(error),
+                Ok(_) => unreachable!("rejected status is never 2xx"),
+            };
         }
         Ok(transfer)
     }
@@ -601,20 +719,22 @@ fn too_large(path: &str, limit: usize) -> Error {
     Error::protocol(path, format!("response is larger than {limit} bytes"))
 }
 
-/// Drops the caches a removal may have made stale.
-struct InvalidateOnDrop<'a> {
+/// Drops the caches a mutation may have made stale.
+struct InvalidateOnDrop<'a, S: AsRef<str>> {
     inner: &'a Inner,
     dir: &'a str,
-    targets: &'a [String],
+    names: &'a [S],
 }
 
-impl Drop for InvalidateOnDrop<'_> {
+impl<S: AsRef<str>> Drop for InvalidateOnDrop<'_, S> {
     fn drop(&mut self) {
-        self.inner.listings.invalidate(self.dir);
-        for target in self.targets {
-            self.inner.listings.invalidate_tree(target);
-            self.inner.links.invalidate_tree(target);
-        }
+        let dir_prefix = format!("{}/", self.dir.trim_end_matches('/'));
+        self.inner
+            .listings
+            .invalidate_children(Some(self.dir), &dir_prefix, self.names);
+        self.inner
+            .links
+            .invalidate_children(None, &dir_prefix, self.names);
     }
 }
 
@@ -645,45 +765,99 @@ fn ends_walk(error: &Error) -> bool {
     matches!(error, Error::RateLimited | Error::Login { .. })
 }
 
-/// A listing's entries with their paths, queueing subdirectories not seen
-/// yet. Nothing is queued if a name cannot be joined.
+/// Appends a listing's entries into `walk` and queues subdirectories.
+/// Nothing is mutated or queued if the listing path or any name is invalid.
 ///
-/// With `skip_repeated`, a name that occurs more than once is returned
-/// apart as ambiguous and not queued: OpenList resolves its path to only one
+/// With `skip_repeated`, a name that occurs more than once is recorded in
+/// `walk.ambiguous` and not queued: OpenList resolves its path to only one
 /// of the copies.
-fn collect(
-    listing: &Listing,
+fn collect_into(
+    listing: Arc<Listing>,
+    walk: &mut PartialWalk,
     queue: &mut VecDeque<String>,
-    visited: &mut HashSet<String>,
     skip_repeated: bool,
-) -> Result<(Vec<WalkEntry>, Vec<String>), Error> {
-    let mut seen = HashSet::new();
-    let repeated: HashSet<&str> = listing
-        .entries
-        .iter()
-        .map(|entry| entry.name.as_str())
-        .filter(|name| skip_repeated && !seen.insert(*name))
-        .collect();
-    let ambiguous = repeated
-        .iter()
-        .map(|name| path::join(&listing.path, name))
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut entries = Vec::new();
+) -> Result<(), Error> {
+    if listing.entries.is_empty() {
+        return Ok(());
+    }
+    let dir = path::normalize_cow(&listing.path)?;
     for entry in &listing.entries {
-        let path = path::join(&listing.path, &entry.name)?;
-        if !repeated.contains(entry.name.as_str()) {
-            entries.push(WalkEntry {
-                path,
-                entry: entry.clone(),
-            });
+        path::validate_child(&dir, &entry.name)?;
+    }
+    if skip_repeated {
+        let mut seen = HashSet::with_capacity(listing.entries.len());
+        let mut repeated: HashSet<&str> = HashSet::new();
+        for entry in &listing.entries {
+            if !seen.insert(entry.name.as_str()) {
+                repeated.insert(entry.name.as_str());
+            }
+        }
+        if !repeated.is_empty() {
+            let prefix = dir.trim_end_matches('/');
+            walk.ambiguous.reserve(repeated.len());
+            for name in &repeated {
+                walk.ambiguous
+                    .push(path::join_normalized_prefix(prefix, name));
+            }
+            if repeated.len() * 2 < listing.entries.len() {
+                walk.entries
+                    .reserve(listing.entries.len() - repeated.len() * 2);
+            }
+            for entry in &listing.entries {
+                if !repeated.contains(entry.name.as_str()) {
+                    let path = path::join_normalized_prefix(prefix, &entry.name);
+                    if entry.is_dir {
+                        queue.push_back(path.clone());
+                    }
+                    walk.entries.push(WalkEntry {
+                        path,
+                        entry: entry.clone(),
+                    });
+                }
+            }
+            return Ok(());
         }
     }
-    for found in &entries {
-        if found.entry.is_dir && visited.insert(found.path.clone()) {
-            queue.push_back(found.path.clone());
+    // Own the normalized dir so `listing` can be unwrapped and its entries
+    // moved without cloning when no cache holds another reference.
+    let dir = dir.into_owned();
+    let prefix = dir.trim_end_matches('/');
+    walk.entries.reserve(listing.entries.len());
+    push_entries(listing, prefix, walk, queue, !skip_repeated);
+    Ok(())
+}
+
+fn push_entries(
+    listing: Arc<Listing>,
+    prefix: &str,
+    walk: &mut PartialWalk,
+    queue: &mut VecDeque<String>,
+    dedup_dirs: bool,
+) {
+    let mut queued_dirs = HashSet::new();
+    match Arc::try_unwrap(listing) {
+        Ok(owned) => {
+            for entry in owned.entries {
+                let path = path::join_normalized_prefix(prefix, &entry.name);
+                if entry.is_dir && (!dedup_dirs || queued_dirs.insert(entry.name.clone())) {
+                    queue.push_back(path.clone());
+                }
+                walk.entries.push(WalkEntry { path, entry });
+            }
+        }
+        Err(shared) => {
+            for entry in &shared.entries {
+                let path = path::join_normalized_prefix(prefix, &entry.name);
+                if entry.is_dir && (!dedup_dirs || queued_dirs.insert(entry.name.clone())) {
+                    queue.push_back(path.clone());
+                }
+                walk.entries.push(WalkEntry {
+                    path,
+                    entry: entry.clone(),
+                });
+            }
         }
     }
-    Ok((entries, ambiguous))
 }
 
 impl Inner {
@@ -708,8 +882,9 @@ impl Inner {
         let first = self.list_page(path, 1, refresh).await?;
         let total = first.total;
         let provider = first.provider;
-        let mut entries = Vec::new();
-        for wire in first.content.unwrap_or_default() {
+        let first_content = first.content.unwrap_or_default();
+        let mut entries = Vec::with_capacity(first_content.len());
+        for wire in first_content {
             entries.push(wire.into_entry(path)?);
         }
         let mut page = 1;
@@ -739,6 +914,7 @@ impl Inner {
                     total,
                 });
             }
+            entries.reserve(content.len());
             for wire in content {
                 entries.push(wire.into_entry(path)?);
             }
@@ -808,6 +984,9 @@ impl Inner {
             .map_err(|error| Error::transport(path, error))?;
         if let Some(delay) = self.requested_pause(&response) {
             self.admission.extend_transfer_cooldown(delay);
+            if !budget.covers(delay.max(self.admission.transfer_cooldown_left())) {
+                return Err(Error::RateLimited);
+            }
         }
         Ok(Transfer::new(response, permit, path))
     }
@@ -902,17 +1081,17 @@ impl Inner {
         Err(Error::protocol(url.path(), "too many redirects"))
     }
 
-    /// Takes a link grant for a request to OpenList. A provider pause that
-    /// began while the request waited for its turn still applies, but is
-    /// waited out without the API slot.
+    /// Takes a link grant for a request to OpenList. Any active provider
+    /// pause is waited out before taking the link grant, and a pause that
+    /// begins while waiting for the grant releases the API slot and loops.
     async fn admit_link_hop(&self, budget: &mut WaitBudget) -> Result<Permit, Error> {
         loop {
+            self.admission.wait_transfer_cooldown(budget).await?;
             let permit = self.admission.acquire(RequestClass::Link, budget).await?;
             if self.admission.transfer_cooldown_left().is_zero() {
                 return Ok(permit);
             }
             drop(permit);
-            self.admission.wait_transfer_cooldown(budget).await?;
         }
     }
 
@@ -947,19 +1126,24 @@ impl Inner {
         url.origin() == self.base.origin() && url.path().starts_with(self.base.path())
     }
 
-    /// Waits for a transfer slot. Transfers honour the client-wide pause
-    /// like API calls, checked again after the slot wait for the same
-    /// reason as in admission.
+    /// Waits for a transfer slot. Transfers honour both pauses without
+    /// holding a semaphore permit while sleeping out a cooldown.
     async fn transfer_slot(
         &self,
         budget: &mut WaitBudget,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, Error> {
-        self.admission.wait_transfer_cooldown(budget).await?;
-        let Ok(permit) = Arc::clone(&self.transfers).acquire_owned().await else {
-            unreachable!("the transfer semaphore is never closed");
-        };
-        self.admission.wait_transfer_cooldown(budget).await?;
-        Ok(permit)
+        loop {
+            self.admission.wait_transfer_cooldown(budget).await?;
+            let Ok(permit) = Arc::clone(&self.transfers).acquire_owned().await else {
+                unreachable!("the transfer semaphore is never closed");
+            };
+            if self.admission.cooldown_left().is_zero()
+                && self.admission.transfer_cooldown_left().is_zero()
+            {
+                return Ok(permit);
+            }
+            drop(permit);
+        }
     }
 
     /// How long a 429 or 503 response asks the client to pause.
@@ -1096,7 +1280,12 @@ impl Inner {
                 Err(Error::Api { code, message, .. }) => {
                     return Err(Error::Login { code, message });
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    if !budget.covers(self.admission.cooldown_left()) {
+                        return Err(Error::RateLimited);
+                    }
+                    return Err(error);
+                }
             }
         }
     }
@@ -1127,6 +1316,22 @@ impl Inner {
         request: reqwest::RequestBuilder,
         budget: &mut WaitBudget,
     ) -> Result<T, Error> {
+        enum ResponseBody {
+            Empty,
+            Single(bytes::Bytes),
+            Multi(Vec<u8>),
+        }
+
+        impl ResponseBody {
+            fn as_slice(&self) -> &[u8] {
+                match self {
+                    Self::Empty => &[],
+                    Self::Single(chunk) => chunk,
+                    Self::Multi(bytes) => bytes,
+                }
+            }
+        }
+
         let path = spec.path;
         let permit = self.admission.acquire(spec.class, budget).await?;
         let mut request = request.timeout(spec.timeout);
@@ -1157,19 +1362,51 @@ impl Inner {
         {
             return Err(too_large(path, limit));
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response
+        let body = match response
             .chunk()
             .await
             .map_err(|error| Error::transport(path, error))?
         {
-            if bytes.len() + chunk.len() > limit {
-                return Err(too_large(path, limit));
+            None => ResponseBody::Empty,
+            Some(first) => {
+                if first.len() > limit {
+                    return Err(too_large(path, limit));
+                }
+                match response
+                    .chunk()
+                    .await
+                    .map_err(|error| Error::transport(path, error))?
+                {
+                    None => ResponseBody::Single(first),
+                    Some(second) => {
+                        if second.len() > limit - first.len() {
+                            return Err(too_large(path, limit));
+                        }
+                        let min_cap = first.len() + second.len();
+                        let cap = response
+                            .content_length()
+                            .and_then(|len| usize::try_from(len).ok())
+                            .map_or(min_cap, |len| len.clamp(min_cap, limit));
+                        let mut bytes = Vec::with_capacity(cap);
+                        bytes.extend_from_slice(&first);
+                        bytes.extend_from_slice(&second);
+                        while let Some(chunk) = response
+                            .chunk()
+                            .await
+                            .map_err(|error| Error::transport(path, error))?
+                        {
+                            if chunk.len() > limit - bytes.len() {
+                                return Err(too_large(path, limit));
+                            }
+                            bytes.extend_from_slice(&chunk);
+                        }
+                        ResponseBody::Multi(bytes)
+                    }
+                }
             }
-            bytes.extend_from_slice(&chunk);
-        }
+        };
         drop(permit);
-        let envelope: Envelope<T> = serde_json::from_slice(&bytes).map_err(|error| {
+        let envelope: Envelope<T> = serde_json::from_slice(body.as_slice()).map_err(|error| {
             // The message can quote the body, so only its position is kept.
             Error::protocol(
                 path,
@@ -1246,21 +1483,61 @@ mod tests {
                 [entry.clone(), entry]
             })
             .collect();
-        let listing = Listing {
+        let listing = Arc::new(Listing {
             path: "/big".into(),
             entries,
             provider: "test".into(),
             fetched_at: Instant::now(),
-        };
+        });
         let started = Instant::now();
-        let (found, ambiguous) =
-            collect(&listing, &mut VecDeque::new(), &mut HashSet::new(), true).unwrap();
-        assert!(found.is_empty());
-        assert_eq!(ambiguous.len(), pairs);
+        let mut walk = PartialWalk::default();
+        collect_into(listing, &mut walk, &mut VecDeque::new(), true).unwrap();
+        assert!(walk.entries.is_empty());
+        assert_eq!(walk.ambiguous.len(), pairs);
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn cached_listing_builds_index_lazily_and_returns_first_duplicate() {
+        let mut entries: Vec<Entry> = (0..100u64)
+            .rev()
+            .map(|i| Entry {
+                name: format!("track-{i:03}.mp3"),
+                is_dir: false,
+                size: i,
+                modified: None,
+                sign: String::new(),
+                hashes: Default::default(),
+            })
+            .collect();
+        // Add a second copy of `track-042.mp3` with a different size after the
+        // first one; both linear and indexed lookups must return the first.
+        entries.push(Entry {
+            name: "track-042.mp3".into(),
+            is_dir: false,
+            size: 9999,
+            modified: None,
+            sign: String::new(),
+            hashes: Default::default(),
+        });
+        let cached = CachedListing::new(Listing {
+            path: "/album".into(),
+            entries,
+            provider: "test".into(),
+            fetched_at: Instant::now(),
+        });
+        // First lookup uses the linear scan without allocating the index.
+        assert_eq!(cached.find("track-042.mp3").unwrap().size, 42);
+        assert!(cached.index.get().is_none());
+        // Second lookup builds the sorted index and preserves first-match semantics.
+        assert_eq!(cached.find("track-042.mp3").unwrap().size, 42);
+        assert!(cached.index.get().is_some());
+        assert_eq!(cached.find("track-000.mp3").unwrap().size, 0);
+        assert_eq!(cached.find("track-099.mp3").unwrap().size, 99);
+        assert_eq!(cached.find("missing.mp3"), None);
     }
 }
