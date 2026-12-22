@@ -513,14 +513,17 @@ mod tests {
         }]);
         assert_ne!(before.digest(), after.digest());
 
+        // Use >= 100 ns steps so Windows SystemTime (100 ns FILETIME ticks)
+        // preserves the sub-second difference.
         let nano_a = listing(vec![Entry {
-            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(1)),
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(100)),
             ..entry("a", 1, 0)
         }]);
         let nano_b = listing(vec![Entry {
-            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(2)),
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(200)),
             ..entry("a", 1, 0)
         }]);
+        assert_ne!(epoch.digest(), nano_a.digest());
         assert_ne!(nano_a.digest(), nano_b.digest());
 
         // Duplicate names: order-independent, and count matters.
