@@ -303,7 +303,7 @@ fn digest_algebra_and_hex() {
                 && w(es, "/a").digest() != d0
         );
     }
-    let (ns, ep, d) = (Duration::from_nanos(1), ST::UNIX_EPOCH, |xs| {
+    let (ns, ep, d) = (Duration::from_nanos(100), ST::UNIX_EPOCH, |xs| {
         w(xs, "/d").digest()
     });
     let ds = [
