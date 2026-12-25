@@ -1,6 +1,6 @@
 //! Failures and how callers and the retry loop classify them.
 
-use crate::limit::RequestClass;
+use crate::admission::RequestClass;
 
 /// Everything a request can fail with. `Display` never includes response bodies.
 #[derive(Debug, Clone, thiserror::Error)]
