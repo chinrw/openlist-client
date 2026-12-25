@@ -1,972 +1,683 @@
-//! A bounded in-memory cache that also merges concurrent fetches of one key.
-//!
-//! Every link request costs one provider call, and 115 limits them per
-//! minute. Seeking in a player sends many Range requests for one file, and a
-//! page of tracks asks about many files in one directory, so most requests
-//! repeat a key that is cached or already being fetched.
-
-use std::{
-    collections::{HashMap, HashSet},
-    future::Future,
-    sync::{
-        Arc, Mutex, MutexGuard, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
-
-use futures_util::future::{BoxFuture, FutureExt, Shared};
-use tokio::{task::AbortHandle, time::Instant};
-
 use crate::Error;
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::future::{Future, poll_fn};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::{cmp::Reverse, mem, ops::Bound, pin::Pin, task::Poll, time::Duration};
+use tokio::{sync::watch, time::Instant};
 
-/// Longer TTLs are cut to this, which also keeps `Instant` from
-/// overflowing.
-const MAX_TTL: Duration = Duration::from_secs(86_400);
+#[derive(Default)]
+struct Fx(u64);
+impl Hasher for Fx {
+    fn write(&mut self, mut b: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        while let Some((c, r)) = b.split_first_chunk::<8>() {
+            self.0 = (self.0.rotate_left(5) ^ u64::from_ne_bytes(*c)).wrapping_mul(K);
+            b = r;
+        }
+        for &x in b {
+            self.0 = (self.0.rotate_left(5) ^ x as u64).wrapping_mul(K);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
-type SharedFetch<V> = Shared<BoxFuture<'static, Result<V, Error>>>;
-
+type FxMap<V> = HashMap<Arc<str>, Slot<V>, BuildHasherDefault<Fx>>;
+type Job<V> = (u64, Arc<str>, watch::Sender<Option<Result<V, Error>>>);
+type Res<V> = Result<(V, Duration), Error>;
+type Fut<V> = Pin<Box<dyn Future<Output = Res<V>> + Send>>;
+type Heap = BinaryHeap<Reverse<(Instant, u64, Arc<str>)>>;
+type Idx = (BTreeSet<Arc<str>>, Heap, usize, u64, usize);
+#[repr(align(64))]
+struct Shard<V>(RwLock<FxMap<V>>);
 enum Slot<V> {
-    Ready {
-        value: V,
-        expires_at: Instant,
-    },
-    Pending {
-        id: u64,
-        fetch: SharedFetch<V>,
-        state: Arc<FetchState>,
-    },
+    Ready(u64, V, Instant),
+    Pending(Arc<Job<V>>),
 }
-
-/// What a fetch's callers share, apart from its slot: an invalidation can
-/// drop the slot while callers still wait, and the last of them must still
-/// be able to abort it.
-struct FetchState {
-    key: Arc<str>,
-    /// Callers still waiting. Increments and the final 1 -> 0 transition run
-    /// under `slots`, so a caller joining and the last one leaving cannot race.
-    waiters: AtomicUsize,
-    /// Set by `finish` (or panic cleanup) after updating/removing the slot,
-    /// before releasing `slots`, so normal completions skip locking on drop.
-    finished: AtomicBool,
-    abort: OnceLock<AbortHandle>,
-}
-
 pub(crate) struct Cache<V> {
-    slots: Mutex<HashMap<Arc<str>, Slot<V>>>,
-    capacity: usize,
-    /// Fetches allowed to be in flight at once.
-    max_pending: usize,
-    /// Fetches in flight, counted by the fetch tasks themselves. Slots are
-    /// not counted, because an invalidation removes a slot while its fetch
-    /// keeps running for the callers already waiting.
-    outstanding: Arc<AtomicUsize>,
-    next_id: AtomicU64,
+    shards: [Shard<V>; 64],
+    idx: Mutex<Idx>,
+    total: AtomicUsize,
+    cap: usize,
+    max_p: usize,
 }
 
-/// Held by a fetch task, so the count drops when it finishes or is aborted.
-struct Outstanding(Arc<AtomicUsize>);
-
-impl Drop for Outstanding {
+async fn poll_safe<V>(fut: &mut Fut<V>, k: &str) -> Res<V> {
+    poll_fn(|cx| {
+        catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx)))
+            .unwrap_or_else(|_| Poll::Ready(Err(Error::protocol(k, "fetch panicked"))))
+    })
+    .await
+}
+struct Guard<V: Clone + Send + Sync + 'static>(Weak<Cache<V>>, Arc<Job<V>>, Option<Fut<V>>, bool);
+impl<V: Clone + Send + Sync + 'static> Drop for Guard<V> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        if self.2.is_none() && !self.3 {
+            return;
+        }
+        let Some(c) = self.0.upgrade() else {
+            if self.3 && self.1.2.receiver_count() > 0 {
+                let _ = self
+                    .1
+                    .2
+                    .send(Some(Err(Error::protocol(&self.1.1, "fetch panicked"))));
+            }
+            return;
+        };
+        let (fut, mut idx) = (self.2.take(), c.idx.lock().unwrap());
+        if let Some(f) = fut
+            && self.1.2.receiver_count() > 0
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            drop(idx); // INV-36: never hold idx across spawn/JoinHandle drop.
+            rt.spawn(run_bg(Guard(self.0.clone(), self.1.clone(), None, true), f));
+            return;
+        }
+        if self.1.2.receiver_count() > 0 {
+            let _ = self
+                .1
+                .2
+                .send(Some(Err(Error::protocol(&self.1.1, "fetch panicked"))));
+        }
+        let rem = c.abort(&mut idx, &self.1);
+        drop((idx, rem));
     }
 }
-
-/// Removes a `Slot::Pending` if the fetch task panics before `finish` runs,
-/// so no later caller can join a dead slot.
-struct PendingCleanup<V: Clone + Send + Sync + 'static> {
-    cache: Weak<Cache<V>>,
-    state: Arc<FetchState>,
-    id: u64,
-    armed: bool,
-}
-
-impl<V: Clone + Send + Sync + 'static> Drop for PendingCleanup<V> {
-    fn drop(&mut self) {
-        if !self.armed {
-            return;
-        }
-        let removed = self.cache.upgrade().and_then(|cache| {
-            let mut slots = cache.slots();
-            let key = self.state.key.as_ref();
-            let removed = if matches!(slots.get(key), Some(Slot::Pending { id, .. }) if *id == self.id)
-            {
-                slots.remove(key)
-            } else {
-                None
-            };
-            self.state.finished.store(true, Ordering::Release);
-            removed
-        });
-        drop(removed);
-    }
-}
-
-/// One caller waiting on a fetch. Dropping the last one aborts the fetch,
-/// which releases its admission permit: a fetch nobody waits for must not
-/// keep a place in the provider's rate-limited queue.
-struct Waiter<V: Clone + Send + Sync + 'static> {
-    cache: Weak<Cache<V>>,
-    id: u64,
-    state: Arc<FetchState>,
-}
-
-struct StartedFetch<V: Clone + Send + Sync + 'static> {
-    shared: SharedFetch<V>,
-    waiter: Waiter<V>,
-    replaced: Option<Slot<V>>,
-}
-
-impl<V: Clone + Send + Sync + 'static> Drop for Waiter<V> {
-    fn drop(&mut self) {
-        if self.state.finished.load(Ordering::Acquire) {
-            return;
-        }
-        let mut current = self.state.waiters.load(Ordering::Relaxed);
-        while current > 1 {
-            match self.state.waiters.compare_exchange_weak(
-                current,
-                current - 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(actual) => current = actual,
+async fn run_bg<V: Clone + Send + Sync + 'static>(mut g: Guard<V>, mut f: Fut<V>) {
+    loop {
+        tokio::select! {
+            out = poll_safe(&mut f, &g.1.1) => {
+                g.3 = false;
+                if let Some(c) = g.0.upgrade() { let _ = c.finish(&g.1, out); } else if g.1.2.receiver_count() > 0 { let _ = g.1.2.send(Some(out.map(|(v, _)| v))); }
+                return;
+            }
+            () = g.1.2.closed() => {
+                if let Some(c) = g.0.upgrade() {
+                    let mut idx = c.idx.lock().unwrap();
+                    if g.1.2.receiver_count() > 0 { continue; }
+                    let rem = c.abort(&mut idx, &g.1);
+                    drop((idx, rem));
+                }
+                g.3 = false;
+                return;
             }
         }
-        let cache = self.cache.upgrade();
-        let mut slots = cache.as_ref().map(|cache| cache.slots());
-        if self.state.waiters.fetch_sub(1, Ordering::AcqRel) != 1 {
-            return;
-        }
-        if let Some(abort) = self.state.abort.get() {
-            abort.abort();
-        }
-        let removed = slots.as_mut().and_then(|slots| {
-            let key = self.state.key.as_ref();
-            if matches!(slots.get(key), Some(Slot::Pending { id, .. }) if *id == self.id) {
-                slots.remove(key)
-            } else {
-                None
-            }
-        });
-        drop(slots);
-        drop(removed);
     }
 }
 
 impl<V: Clone + Send + Sync + 'static> Cache<V> {
-    pub(crate) fn new(capacity: usize, max_pending: usize) -> Arc<Self> {
+    pub(crate) fn new(cap: usize, max_p: usize) -> Arc<Self> {
         Arc::new(Self {
-            slots: Mutex::new(HashMap::new()),
-            capacity,
-            max_pending,
-            outstanding: Arc::new(AtomicUsize::new(0)),
-            next_id: AtomicU64::new(0),
+            shards: std::array::from_fn(|_| Shard(RwLock::new(FxMap::default()))),
+            idx: Mutex::default(),
+            total: AtomicUsize::new(0),
+            cap,
+            max_p,
         })
     }
-
-    fn slots(&self) -> MutexGuard<'_, HashMap<Arc<str>, Slot<V>>> {
-        self.slots.lock().expect("cache mutex poisoned")
+    fn sh(&self, k: &str) -> &RwLock<FxMap<V>> {
+        let mut h = Fx::default();
+        h.write(k.as_bytes());
+        &self.shards[((h.0 >> 26) as usize) & 63].0
     }
-
-    /// Returns a cached value that has not expired.
-    #[cfg(test)]
-    pub(crate) fn get(&self, key: &str) -> Option<V> {
-        match self.slots().get(key) {
-            Some(Slot::Ready { value, expires_at }) if *expires_at > Instant::now() => {
-                Some(value.clone())
-            }
+    fn take(&self, idx: &mut Idx, k: &str, p: impl FnOnce(&Slot<V>) -> bool) -> Option<Slot<V>> {
+        let mut m = self.sh(k).write().unwrap();
+        let old = m.get(k).is_some_and(p).then(|| m.remove(k))??;
+        drop(m);
+        idx.0.remove(k);
+        idx.2 -= usize::from(matches!(old, Slot::Ready(..)));
+        self.total.fetch_sub(1, Release);
+        Some(old)
+    }
+    fn abort(&self, idx: &mut Idx, j: &Job<V>) -> Option<Slot<V>> {
+        idx.4 -= 1;
+        self.take(idx, &j.1, |s| matches!(s, Slot::Pending(p) if p.0 == j.0))
+    }
+    pub(crate) fn get_cached(&self, k: &str) -> Option<V> {
+        if self.total.load(Acquire) == 0 {
+            return None;
+        }
+        match self.sh(k).read().unwrap().get(k) {
+            Some(Slot::Ready(_, v, e)) if *e > Instant::now() => Some(v.clone()),
             _ => None,
         }
     }
-
-    /// Returns the cached value, joins a fetch already in flight, or starts
-    /// `make_fetch()`. The fetch yields the value and how long to keep it.
-    ///
-    /// All callers waiting on one fetch get the same result, errors
-    /// included, so a failure is not retried once per waiter. Errors are
-    /// never cached. When every caller has gone, the fetch is aborted.
-    ///
-    /// # Errors
-    /// [`Error::Busy`] when `max_pending` fetches of other keys are in
-    /// flight, or the fetch's own error.
-    pub(crate) async fn get_or_fetch<F>(
+    pub(crate) async fn get_or_fetch<F: Future<Output = Res<V>> + Send + 'static>(
         self: &Arc<Self>,
-        key: &str,
-        make_fetch: impl FnOnce() -> F,
-    ) -> Result<V, Error>
-    where
-        F: Future<Output = Result<(V, Duration), Error>> + Send + 'static,
-    {
-        let started = {
-            let mut slots = self.slots();
-            match slots.get(key) {
-                Some(Slot::Ready { value, expires_at }) if *expires_at > Instant::now() => {
-                    return Ok(value.clone());
-                }
-                Some(Slot::Pending { id, fetch, state }) => {
-                    state.waiters.fetch_add(1, Ordering::AcqRel);
-                    StartedFetch {
-                        shared: fetch.clone(),
-                        waiter: self.waiter(*id, state),
-                        replaced: None,
-                    }
-                }
-                _ => self.start(&mut slots, key, make_fetch)?,
-            }
-        };
-        drop(started.replaced);
-        let _waiter = started.waiter;
-        started.shared.await
+        k: &str,
+        f: impl FnOnce() -> F,
+    ) -> Result<V, Error> {
+        self.fetch(k, false, || Box::pin(f())).await
     }
-
-    fn waiter(self: &Arc<Self>, id: u64, state: &Arc<FetchState>) -> Waiter<V> {
-        Waiter {
-            cache: Arc::downgrade(self),
-            id,
-            state: Arc::clone(state),
+    pub(crate) async fn fetch_fresh<F: Future<Output = Res<V>> + Send + 'static>(
+        self: &Arc<Self>,
+        k: &str,
+        f: impl FnOnce() -> F,
+    ) -> Result<V, Error> {
+        self.fetch(k, true, || Box::pin(f())).await
+    }
+    async fn fetch(
+        self: &Arc<Self>,
+        k: &str,
+        fr: bool,
+        mk: impl FnOnce() -> Fut<V>,
+    ) -> Result<V, Error> {
+        if !fr && let Some(v) = self.get_cached(k) {
+            return Ok(v);
         }
-    }
-
-    /// Starts `fetch` even if a value is cached or a fetch is in flight, and
-    /// stores its result unless the key is invalidated meanwhile. Later
-    /// callers of [`Cache::get_or_fetch`] join it.
-    pub(crate) async fn fetch_fresh<F>(
-        self: &Arc<Self>,
-        key: &str,
-        make_fetch: impl FnOnce() -> F,
-    ) -> Result<V, Error>
-    where
-        F: Future<Output = Result<(V, Duration), Error>> + Send + 'static,
-    {
-        let started = {
-            let mut slots = self.slots();
-            self.start(&mut slots, key, make_fetch)?
-        };
-        drop(started.replaced);
-        let _waiter = started.waiter;
-        started.shared.await
-    }
-
-    /// Starts `make_fetch()` as the slot's fetch, with the caller as its first
-    /// waiter.
-    fn start<F>(
-        self: &Arc<Self>,
-        slots: &mut HashMap<Arc<str>, Slot<V>>,
-        key: &str,
-        make_fetch: impl FnOnce() -> F,
-    ) -> Result<StartedFetch<V>, Error>
-    where
-        F: Future<Output = Result<(V, Duration), Error>> + Send + 'static,
-    {
-        // Checked and taken under the slots lock, so two callers cannot both
-        // take the last place.
-        if self.outstanding.load(Ordering::Acquire) >= self.max_pending {
-            return Err(Error::Busy);
-        }
-        let fetch = make_fetch();
-        self.outstanding.fetch_add(1, Ordering::AcqRel);
-        let outstanding = Outstanding(Arc::clone(&self.outstanding));
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let cache = Arc::downgrade(self);
-        let shared_key: Arc<str> = Arc::from(key);
-        let state = Arc::new(FetchState {
-            key: Arc::clone(&shared_key),
-            waiters: AtomicUsize::new(1),
-            finished: AtomicBool::new(false),
-            abort: OnceLock::new(),
-        });
-        let task_state = Arc::clone(&state);
-        // The fetch runs in its own task, so one caller being cancelled does
-        // not cancel it for the others. When the last caller goes, the
-        // `Waiter` aborts the task, which drops its admission permit; kept
-        // in the slot unpolled instead, it would hold the permit forever.
-        let task = tokio::spawn(async move {
-            let _outstanding = outstanding;
-            let mut cleanup = PendingCleanup {
-                cache: cache.clone(),
-                state: Arc::clone(&task_state),
-                id,
-                armed: true,
+        let mut g = {
+            let mut idx = self.idx.lock().unwrap();
+            let join = if fr {
+                None
+            } else {
+                let s = self.sh(k).read().unwrap();
+                match s.get(k) {
+                    Some(Slot::Ready(_, v, e)) if *e > Instant::now() => return Ok(v.clone()),
+                    Some(Slot::Pending(j)) => Some(j.2.subscribe()),
+                    _ => None,
+                }
             };
-            let result = fetch.await;
-            cleanup.armed = false;
-            finish(&cache, &task_state, id, &result);
-            result.map(|(value, _)| value)
-        });
-        let _ = state.abort.set(task.abort_handle());
-        let panic_key = Arc::clone(&shared_key);
-        let shared = async move {
-            task.await
-                .unwrap_or_else(|_| Err(Error::protocol(&panic_key, "the fetch task panicked")))
-        }
-        .boxed()
-        .shared();
-        // A fetch this one replaces (a forced refresh) keeps running for
-        // its own callers, and their waiters no longer find its slot.
-        let waiter = self.waiter(id, &state);
-        let replaced = slots.insert(
-            shared_key,
-            Slot::Pending {
-                id,
-                fetch: shared.clone(),
-                state,
-            },
-        );
-        Ok(StartedFetch {
-            shared,
-            waiter,
-            replaced,
-        })
-    }
-
-    /// Drops the key. A fetch in flight still answers its waiters but its
-    /// result is not stored, because it may predate the invalidation.
-    pub(crate) fn invalidate(&self, key: &str) {
-        let removed = self.slots().remove(key);
-        drop(removed);
-    }
-
-    /// Drops `root` and every key below it, as [`Cache::invalidate`] does
-    /// for one key.
-    #[cfg(test)]
-    pub(crate) fn invalidate_tree(&self, root: &str) {
-        let prefix = format!("{}/", root.trim_end_matches('/'));
-        let mut removed = Vec::new();
-        {
-            let mut slots = self.slots();
-            let doomed: Vec<Arc<str>> = slots
-                .keys()
-                .filter(|key| key.as_ref() == root || key.starts_with(&prefix))
-                .cloned()
-                .collect();
-            for key in doomed {
-                if let Some(slot) = slots.remove(&key) {
-                    removed.push(slot);
-                }
+            if let Some(mut rx) = join {
+                drop(idx);
+                return rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .map(|r| r.as_ref().unwrap().clone())
+                    .unwrap_or_else(|_| Err(Error::protocol(k, "fetch panicked")));
             }
-        }
-        drop(removed);
+            if idx.4 >= self.max_p {
+                return Err(Error::Busy);
+            }
+            let (fut, id, sk) = (mk(), idx.3, Arc::<str>::from(k));
+            (idx.3, idx.4) = (id + 1, idx.4 + 1);
+            let j = Arc::new((id, sk.clone(), watch::channel(None).0));
+            let old = self
+                .sh(&sk)
+                .write()
+                .unwrap()
+                .insert(sk.clone(), Slot::Pending(j.clone()));
+            match &old {
+                Some(Slot::Ready(..)) => idx.2 -= 1,
+                None => {
+                    idx.0.insert(sk);
+                    self.total.fetch_add(1, SeqCst);
+                }
+                _ => {}
+            }
+            drop((idx, old));
+            Guard(Arc::downgrade(self), j, Some(fut), false)
+        };
+        let out = poll_safe(g.2.as_mut().unwrap(), &g.1.1).await;
+        drop(g.2.take());
+        self.finish(&g.1, out)
     }
-
-    /// Drops `parent` (if given) and every key at or below `dir_prefix + name`
-    /// for each name in `names`, in a single pass.
+    fn finish(&self, j: &Job<V>, out: Res<V>) -> Result<V, Error> {
+        let (mut ev, mut idx) = (Vec::new(), self.idx.lock().unwrap());
+        idx.4 -= 1;
+        let mut m = self.sh(&j.1).write().unwrap();
+        if matches!(m.get(&j.1), Some(Slot::Pending(p)) if p.0 == j.0) {
+            if let Ok((v, t)) = &out
+                && !t.is_zero()
+                && self.cap > 0
+            {
+                let exp = Instant::now() + (*t).min(Duration::from_secs(86_400));
+                ev.extend(m.insert(j.1.clone(), Slot::Ready(j.0, v.clone(), exp)));
+                drop(m);
+                idx.2 += 1;
+                idx.1.push(Reverse((exp, j.0, j.1.clone())));
+                while idx.2 > self.cap
+                    && let Some(Reverse((_, id, k))) = idx.1.pop()
+                {
+                    ev.extend(self.take(
+                        &mut idx,
+                        &k,
+                        |s| matches!(s, Slot::Ready(c, ..) if *c == id),
+                    ));
+                }
+                if idx.1.len() > idx.2.saturating_mul(4).max(64) {
+                    idx.1.retain(|Reverse((_, id, k))| matches!(self.sh(k).read().unwrap().get(k), Some(Slot::Ready(c, ..)) if c == id));
+                }
+            } else {
+                ev.extend(m.remove(&j.1));
+                drop(m);
+                idx.0.remove(&j.1);
+                self.total.fetch_sub(1, Release);
+            }
+        } else {
+            drop(m);
+        }
+        drop((idx, ev));
+        let res = out.map(|(v, _)| v);
+        if j.2.receiver_count() > 0 {
+            let _ = j.2.send(Some(res.clone()));
+        }
+        res
+    }
+    fn rm(&self, k: &str, p: impl FnOnce(&Slot<V>) -> bool) {
+        if self.total.load(Acquire) != 0 {
+            let mut idx = self.idx.lock().unwrap();
+            let r = self.take(&mut idx, k, p);
+            drop((idx, r));
+        }
+    }
+    pub(crate) fn invalidate(&self, k: &str) {
+        self.rm(k, |_| true);
+    }
+    pub(crate) fn remove_if(&self, k: &str, m: impl FnOnce(&V) -> bool) {
+        self.rm(k, |s| matches!(s, Slot::Ready(_, v, _) if m(v)));
+    }
     pub(crate) fn invalidate_children<S: AsRef<str>>(
         &self,
-        parent: Option<&str>,
-        dir_prefix: &str,
-        names: &[S],
+        par: Option<&str>,
+        pre: &str,
+        ns: &[S],
     ) {
-        let set: Option<HashSet<&str>> =
-            (names.len() > 1).then(|| names.iter().map(AsRef::as_ref).collect());
-        let single = (names.len() == 1).then(|| names[0].as_ref());
-        let matches_child = |key: &str| {
-            let Some(rest) = key.strip_prefix(dir_prefix) else {
-                return false;
-            };
-            let child = rest.split_once('/').map_or(rest, |(first, _)| first);
-            if let Some(set) = &set {
-                set.contains(child)
-            } else {
-                single == Some(child)
-            }
-        };
-        let mut removed = Vec::new();
-        {
-            let mut slots = self.slots();
-            let doomed: Vec<Arc<str>> = slots
-                .keys()
-                .filter(|key| parent == Some(key.as_ref()) || matches_child(key))
+        if self.total.load(Acquire) == 0 || (par.is_none() && ns.is_empty()) {
+            return;
+        }
+        let (mut rem, mut idx) = (Vec::new(), self.idx.lock().unwrap());
+        rem.extend(par.and_then(|p| self.take(&mut idx, p, |_| true)));
+        let mut buf = String::from(pre);
+        for n in ns {
+            buf.truncate(pre.len());
+            buf.push_str(n.as_ref());
+            rem.extend(self.take(&mut idx, &buf, |_| true));
+            buf.push('/');
+            let b = buf.as_str();
+            let ks: Vec<_> = idx
+                .0
+                .range::<str, _>((Bound::Included(b), Bound::Unbounded))
+                .take_while(|k| k.starts_with(b))
                 .cloned()
                 .collect();
-            for key in doomed {
-                if let Some(slot) = slots.remove(&key) {
-                    removed.push(slot);
-                }
-            }
+            rem.extend(ks.iter().filter_map(|k| self.take(&mut idx, k, |_| true)));
         }
-        drop(removed);
+        drop((idx, rem));
     }
-
-    /// Drops the key only if its cached value matches, so a value another
-    /// task just stored survives.
-    pub(crate) fn remove_if(&self, key: &str, matches: impl FnOnce(&V) -> bool) {
-        let removed = {
-            let mut slots = self.slots();
-            if let Some(Slot::Ready { value, .. }) = slots.get(key)
-                && matches(value)
-            {
-                slots.remove(key)
-            } else {
-                None
-            }
-        };
-        drop(removed);
-    }
-
     pub(crate) fn clear(&self) {
-        let old = std::mem::take(&mut *self.slots());
-        drop(old);
-    }
-
-    fn evict(&self, slots: &mut HashMap<Arc<str>, Slot<V>>, evicted: &mut Vec<Slot<V>>) {
-        if slots.len() <= self.capacity {
+        if self.total.load(Acquire) == 0 {
             return;
         }
-        let ready_count = slots
-            .values()
-            .filter(|slot| matches!(slot, Slot::Ready { .. }))
-            .count();
-        if ready_count <= self.capacity {
-            return;
-        }
-        let now = Instant::now();
-        let mut expired = Vec::new();
-        let mut live_ready = Vec::with_capacity(ready_count);
-        for (key, slot) in slots.iter() {
-            if let Slot::Ready { expires_at, .. } = slot {
-                if *expires_at <= now {
-                    expired.push(Arc::clone(key));
-                } else {
-                    live_ready.push((*expires_at, Arc::clone(key)));
-                }
-            }
-        }
-        for key in expired {
-            if let Some(slot) = slots.remove(&key) {
-                evicted.push(slot);
-            }
-        }
-        if live_ready.len() <= self.capacity {
-            return;
-        }
-        // Dropping an eighth at once keeps eviction off every insert.
-        let target = self.capacity - self.capacity / 8;
-        let to_drop = live_ready.len() - target;
-        if to_drop < live_ready.len() {
-            live_ready.select_nth_unstable_by_key(to_drop - 1, |(exp, _)| *exp);
-        }
-        for (_, key) in live_ready.into_iter().take(to_drop) {
-            if let Some(slot) = slots.remove(&key) {
-                evicted.push(slot);
-            }
-        }
+        let mut idx = self.idx.lock().unwrap();
+        let old = (
+            mem::take(&mut idx.0),
+            mem::take(&mut idx.1),
+            self.shards
+                .each_ref()
+                .map(|s| mem::take(&mut *s.0.write().unwrap())),
+        );
+        idx.2 = 0;
+        self.total.store(0, Release);
+        drop((idx, old));
     }
-}
-
-fn finish<V: Clone + Send + Sync + 'static>(
-    cache: &Weak<Cache<V>>,
-    state: &FetchState,
-    id: u64,
-    result: &Result<(V, Duration), Error>,
-) {
-    let Some(cache) = cache.upgrade() else {
-        state.finished.store(true, Ordering::Release);
-        return;
-    };
-    let mut evicted = Vec::new();
-    {
-        let mut slots = cache.slots();
-        let key = state.key.as_ref();
-        // Only the fetch that owns the slot may fill it. An invalidation or a
-        // forced refresh in the meantime replaced or removed it.
-        if matches!(slots.get(key), Some(Slot::Pending { id: current, .. }) if *current == id) {
-            match result {
-                Ok((value, ttl)) if !ttl.is_zero() => {
-                    let expires_at = Instant::now() + (*ttl).min(MAX_TTL);
-                    if let Some(slot) = slots.get_mut(key) {
-                        *slot = Slot::Ready {
-                            value: value.clone(),
-                            expires_at,
-                        };
-                    }
-                    cache.evict(&mut slots, &mut evicted);
-                }
-                _ => {
-                    if let Some(old) = slots.remove(key) {
-                        evicted.push(old);
-                    }
-                }
-            }
-        }
-        state.finished.store(true, Ordering::Release);
-    }
-    drop(evicted);
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicUsize;
-
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use tokio::sync::oneshot;
 
-    const TTL: Duration = Duration::from_secs(60);
-
-    fn counted(
-        calls: &Arc<AtomicUsize>,
-        value: u32,
-    ) -> impl Future<Output = Result<(u32, Duration), Error>> + Send + 'static {
-        let calls = Arc::clone(calls);
-        async move {
-            calls.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            Ok((value, TTL))
+    async fn yld() {
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
         }
     }
-
-    #[tokio::test(start_paused = true)]
-    async fn concurrent_callers_share_one_fetch() {
-        let cache = Cache::new(16, usize::MAX);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let (a, b, c) = tokio::join!(
-            cache.get_or_fetch("k", || counted(&calls, 1)),
-            cache.get_or_fetch("k", || counted(&calls, 2)),
-            cache.get_or_fetch("k", || counted(&calls, 3)),
-        );
-        assert_eq!((a.unwrap(), b.unwrap(), c.unwrap()), (1, 1, 1));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            cache
-                .get_or_fetch("k", || counted(&calls, 4))
-                .await
-                .unwrap(),
-            1
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    fn rng(s: &mut u64) -> u64 {
+        *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (*s ^ (*s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 
     #[tokio::test(start_paused = true)]
-    async fn values_expire_after_their_ttl() {
-        let cache = Cache::new(16, usize::MAX);
-        let calls = Arc::new(AtomicUsize::new(0));
-        cache
-            .get_or_fetch("k", || counted(&calls, 1))
-            .await
-            .unwrap();
-        tokio::time::sleep(TTL).await;
-        assert_eq!(cache.get("k"), None);
-        assert_eq!(
-            cache
-                .get_or_fetch("k", || counted(&calls, 2))
-                .await
-                .unwrap(),
-            2
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn errors_reach_every_waiter_and_are_not_cached() {
-        let cache: Arc<Cache<u32>> = Cache::new(16, usize::MAX);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let failing = || {
-            let calls = Arc::clone(&calls);
-            async move {
-                calls.fetch_add(1, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                Err(Error::RateLimited)
+    async fn cache_oracle_and_compaction() {
+        const KS: &[&str] = &[
+            "/", "/a", "/a-b", "/a/1", "/w", "/w/sub", "/w/sub-2", "/w/sub/c",
+        ];
+        const TS: &[Duration] = &[
+            Duration::ZERO,
+            Duration::from_secs(5),
+            Duration::from_secs(20),
+            Duration::MAX,
+        ];
+        struct Dec(Arc<AtomicUsize>);
+        impl Drop for Dec {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
             }
-        };
-        let (a, b) = tokio::join!(
-            cache.get_or_fetch("k", failing),
-            cache.get_or_fetch("k", failing)
-        );
-        assert!(matches!(a, Err(Error::RateLimited)));
-        assert!(matches!(b, Err(Error::RateLimited)));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(cache.get_or_fetch("k", failing).await.is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn invalidation_during_a_fetch_discards_its_result() {
-        let cache = Cache::new(16, usize::MAX);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let fetch = {
-            let cache = Arc::clone(&cache);
-            let calls = Arc::clone(&calls);
-            tokio::spawn(async move { cache.get_or_fetch("k", || counted(&calls, 1)).await })
-        };
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        cache.invalidate("k");
-        assert_eq!(
-            fetch.await.unwrap().unwrap(),
-            1,
-            "the waiter still gets its answer"
-        );
-        assert_eq!(cache.get("k"), None);
-    }
-
-    async fn fixed(value: u32, ttl: Duration) -> Result<(u32, Duration), Error> {
-        Ok((value, ttl))
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn eviction_keeps_the_newest_entries_within_capacity() {
-        let cache = Cache::new(8, usize::MAX);
-        for i in 0..20u32 {
-            let ttl = TTL + Duration::from_secs(u64::from(i));
-            cache
-                .get_or_fetch(&i.to_string(), || fixed(i, ttl))
-                .await
-                .unwrap();
         }
-        let kept: Vec<u32> = (0..20u32)
-            .filter_map(|i| cache.get(&i.to_string()))
-            .collect();
-        assert!(kept.len() <= 8, "{kept:?}");
-        assert!(kept.contains(&19));
-        assert!(!kept.contains(&0));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn zero_ttl_is_not_stored_and_huge_ttl_does_not_overflow() {
-        let cache = Cache::new(8, usize::MAX);
-        cache
-            .get_or_fetch("k", || fixed(1, Duration::ZERO))
-            .await
-            .unwrap();
-        assert_eq!(cache.get("k"), None);
-        cache
-            .get_or_fetch("k", || fixed(2, Duration::MAX))
-            .await
-            .unwrap();
-        assert_eq!(cache.get("k"), Some(2));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_fetch_abandoned_by_every_caller_is_aborted_and_frees_its_key() {
-        let cache = Cache::new(8, usize::MAX);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let finished = Arc::new(AtomicUsize::new(0));
-        let slow = {
-            let finished = Arc::clone(&finished);
-            async move {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                finished.fetch_add(1, Ordering::SeqCst);
-                Ok((1, TTL))
+        let mut s = std::env::var("OPENLIST_TEST_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0x5EED_CA01u64);
+        for &(cap, mp) in &[(1, 1), (4, 2)] {
+            let (c, act, mut mdl) = (
+                Cache::<u32>::new(cap, mp),
+                Arc::new(AtomicUsize::new(0)),
+                HashMap::<&str, (u32, Instant)>::new(),
+            );
+            type Flight<'a> = (
+                &'a str,
+                bool,
+                oneshot::Sender<Res<u32>>,
+                Vec<tokio::task::JoinHandle<Result<u32, Error>>>,
+            );
+            let mut fls: Vec<Flight<'_>> = vec![];
+            for step in 0..90u32 {
+                let (op, k) = (rng(&mut s) % 10, KS[(rng(&mut s) as usize) % KS.len()]);
+                mdl.retain(|_, (_, e)| *e > Instant::now());
+                match op {
+                    0..=2 => {
+                        let fr = op == 2;
+                        if !fr && let Some(&(v, _)) = mdl.get(k) {
+                            assert_eq!(
+                                c.get_or_fetch(k, || async { Ok((999, Duration::from_secs(9))) })
+                                    .await
+                                    .unwrap(),
+                                v
+                            );
+                        } else if !fr && let Some(fl) = fls.iter_mut().find(|f| f.0 == k && f.1) {
+                            let cc = c.clone();
+                            fl.3.push(tokio::spawn(async move {
+                                cc.get_or_fetch(k, || async { panic!() }).await
+                            }));
+                        } else if fls.len() >= mp {
+                            let f = || async { Ok((0, Duration::from_secs(5))) };
+                            assert!(matches!(
+                                if fr {
+                                    c.fetch_fresh(k, f).await
+                                } else {
+                                    c.get_or_fetch(k, f).await
+                                },
+                                Err(Error::Busy)
+                            ));
+                        } else {
+                            if fr {
+                                mdl.remove(k);
+                                fls.iter_mut()
+                                    .filter(|f| f.0 == k)
+                                    .for_each(|f| f.1 = false);
+                            }
+                            let ((tx, rx), cc, a) =
+                                (oneshot::channel::<Res<u32>>(), c.clone(), act.clone());
+                            fls.push((
+                                k,
+                                true,
+                                tx,
+                                vec![tokio::spawn(async move {
+                                    let f = move || async move {
+                                        assert!(a.fetch_add(1, SeqCst) < mp);
+                                        let _d = Dec(a);
+                                        let r = rx.await.unwrap();
+                                        assert!(!matches!(r, Err(Error::Busy)));
+                                        r
+                                    };
+                                    if fr {
+                                        cc.fetch_fresh(k, f).await
+                                    } else {
+                                        cc.get_or_fetch(k, f).await
+                                    }
+                                })],
+                            ));
+                        }
+                        yld().await;
+                    }
+                    3 | 4 if !fls.is_empty() => {
+                        let (fk, ok, tx, ws) = fls.remove((rng(&mut s) as usize) % fls.len());
+                        let (kd, val, ttl) = (
+                            rng(&mut s) % 5,
+                            step + 1,
+                            TS[(rng(&mut s) as usize) % TS.len()],
+                        );
+                        let _ = tx.send(match kd {
+                            0 => Err(Error::RateLimited),
+                            1 => Err(Error::Busy),
+                            _ => Ok((val, ttl)),
+                        });
+                        for w in ws {
+                            match (kd, w.await.unwrap()) {
+                                (0, Err(Error::RateLimited)) | (1, Err(Error::Protocol { .. })) => {
+                                }
+                                (2.., Ok(v)) if v == val => {}
+                                x => panic!("{x:?}"),
+                            }
+                        }
+                        if kd >= 2 && ok && !ttl.is_zero() {
+                            mdl.insert(
+                                fk,
+                                (val, Instant::now() + ttl.min(Duration::from_secs(86_400))),
+                            );
+                            while mdl.len() > cap {
+                                let me = mdl.values().map(|(_, e)| *e).min().unwrap();
+                                let ev =
+                                    *mdl.keys().find(|&&ek| c.get_cached(ek).is_none()).unwrap();
+                                assert_eq!(mdl[ev].1, me);
+                                mdl.remove(ev);
+                            }
+                        }
+                    }
+                    5 if !fls.is_empty() => {
+                        let i = (rng(&mut s) as usize) % fls.len();
+                        fls[i].3.pop().unwrap().abort();
+                        if fls[i].3.is_empty() {
+                            fls.remove(i);
+                        }
+                        yld().await;
+                    }
+                    6 => {
+                        c.invalidate(k);
+                        mdl.remove(k);
+                        fls.iter_mut()
+                            .filter(|f| f.0 == k)
+                            .for_each(|f| f.1 = false);
+                    }
+                    7 => {
+                        let (p, pre, ns): (Option<&str>, &str, &[&str]) = if rng(&mut s) & 1 == 0 {
+                            (None, "/", &["a"])
+                        } else {
+                            (Some("/w"), "/w/", &["sub"])
+                        };
+                        c.invalidate_children(p, pre, ns);
+                        let hit = |x: &str| {
+                            p == Some(x)
+                                || ns.iter().any(|n| {
+                                    x.strip_prefix(pre).is_some_and(|r| {
+                                        r == *n
+                                            || (r.starts_with(n)
+                                                && r.as_bytes().get(n.len()) == Some(&b'/'))
+                                    })
+                                })
+                        };
+                        mdl.retain(|x, _| !hit(x));
+                        fls.iter_mut()
+                            .filter(|f| hit(f.0))
+                            .for_each(|f| f.1 = false);
+                    }
+                    8 => {
+                        let (h, t) = (rng(&mut s) & 1 == 0, mdl.get(k).map(|&(v, _)| v));
+                        c.remove_if(k, |v| h && Some(*v) == t);
+                        if h && t.is_some() {
+                            mdl.remove(k);
+                        }
+                    }
+                    _ if rng(&mut s).is_multiple_of(3) => {
+                        c.clear();
+                        mdl.clear();
+                        fls.iter_mut().for_each(|f| f.1 = false);
+                    }
+                    _ => tokio::time::advance(Duration::from_secs(1 + rng(&mut s) % 25)).await,
+                }
+                mdl.retain(|_, (_, e)| *e > Instant::now());
+                for &ek in KS {
+                    assert_eq!(c.get_cached(ek), mdl.get(ek).map(|&(v, _)| v));
+                }
             }
-        };
-        let caller = {
-            let cache = Arc::clone(&cache);
-            tokio::spawn(async move { cache.get_or_fetch("k", || slow).await })
-        };
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        caller.abort();
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(finished.load(Ordering::SeqCst), 0, "the fetch was aborted");
-        assert_eq!(cache.get("k"), None);
-        // The key is free for the next caller, which starts its own fetch.
+            for (_, _, _, ws) in fls {
+                ws.into_iter().for_each(|w| w.abort());
+            }
+            yld().await;
+            assert_eq!((act.load(SeqCst), c.idx.lock().unwrap().4), (0, 0));
+        }
+        let c = Cache::new(2, 4);
+        for i in 0..100u32 {
+            c.fetch_fresh(
+                "/h",
+                move || async move { Ok((i, Duration::from_secs(60))) },
+            )
+            .await
+            .unwrap();
+        }
+        assert!(c.idx.lock().unwrap().1.len() <= 64);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reentrant_drop_handoff_inv35_and_inv36() {
+        #[derive(Clone)]
+        struct R(Arc<Cache<R>>, Arc<AtomicBool>, Arc<AtomicUsize>);
+        impl Drop for R {
+            fn drop(&mut self) {
+                if self.1.swap(false, Release) {
+                    let _ = self.0.get_cached("/p");
+                    self.0.invalidate("/p");
+                    self.2.fetch_add(1, Release);
+                }
+            }
+        }
+        let (c, hits) = (Cache::new(1, 4), Arc::new(AtomicUsize::new(0)));
+        for op in 0..6 {
+            let (cc, h, k, t) = (
+                c.clone(),
+                hits.clone(),
+                if op == 4 {
+                    "/e1"
+                } else if op == 5 {
+                    "/e2"
+                } else {
+                    "/x"
+                },
+                if op == 5 { 120 } else { 60 },
+            );
+            c.get_or_fetch(k, move || async move {
+                Ok((
+                    R(cc, Arc::new(AtomicBool::new(false)), h),
+                    Duration::from_secs(t),
+                ))
+            })
+            .await
+            .unwrap()
+            .1
+            .store(true, Release);
+            let (cc, h) = (c.clone(), hits.clone());
+            match op {
+                0 => c.invalidate(k),
+                1 => c.invalidate_children(None, "/", &["x"]),
+                2 => c.remove_if(k, |_| true),
+                3 => c.clear(),
+                _ => {
+                    let _ = c
+                        .fetch_fresh("/e2", move || async move {
+                            Ok((
+                                R(cc, Arc::new(AtomicBool::new(false)), h),
+                                Duration::from_secs(60),
+                            ))
+                        })
+                        .await;
+                }
+            }
+        }
+        assert_eq!(hits.load(Acquire), 6);
+        let (c35, (ch, (tx, rx))) = (
+            Cache::<u32>::new(4, 2),
+            (Cache::<u32>::new(4, 2), oneshot::channel()),
+        );
+        let cc = c35.clone();
         assert_eq!(
-            cache
-                .get_or_fetch("k", || counted(&calls, 2))
+            (
+                c35.get_or_fetch("/w/f", move || async move {
+                    cc.invalidate_children(Some("/w"), "/w/", &["f"]);
+                    Ok((7, Duration::from_secs(60)))
+                })
                 .await
                 .unwrap(),
-            2
+                c35.get_cached("/w/f")
+            ),
+            (7, None)
         );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_fetch_keeps_running_while_any_caller_waits() {
-        let cache = Cache::new(8, usize::MAX);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let spawn = |value| {
-            let cache = Arc::clone(&cache);
-            let calls = Arc::clone(&calls);
-            tokio::spawn(async move { cache.get_or_fetch("k", || counted(&calls, value)).await })
-        };
-        let (first, second) = (spawn(1), spawn(2));
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        first.abort();
-        assert_eq!(second.await.unwrap().unwrap(), 1);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_invalidated_fetch_still_counts_until_it_ends() {
-        let cache = Cache::new(8, 1);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let first = {
-            let cache = Arc::clone(&cache);
-            let calls = Arc::clone(&calls);
-            tokio::spawn(async move { cache.get_or_fetch("a", || counted(&calls, 1)).await })
-        };
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        cache.invalidate("a");
+        let (a, b) = (ch.clone(), ch.clone());
+        let h1 = tokio::spawn(async move {
+            a.get_or_fetch("/h", || async move { rx.await.unwrap() })
+                .await
+        });
+        yld().await;
+        let h2 =
+            tokio::spawn(async move { b.get_or_fetch("/h", || async move { panic!() }).await });
+        yld().await;
+        h1.abort();
+        yld().await;
+        let _ = tx.send(Ok((42, Duration::from_secs(60))));
+        assert_eq!(h2.await.unwrap().unwrap(), 42);
+        let (c2, dropped) = (Cache::<u32>::new(4, 2), Arc::new(AtomicBool::new(false)));
+        struct F(Arc<AtomicBool>);
+        impl Drop for F {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+        let (a, b, d2) = (c2.clone(), c2.clone(), dropped.clone());
+        let h = tokio::spawn(async move {
+            a.get_or_fetch("/z", move || async move {
+                let _f = F(d2);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok((1, Duration::from_secs(10)))
+            })
+            .await
+        });
+        yld().await;
+        let h2 =
+            tokio::spawn(async move { b.get_or_fetch("/z", || async move { panic!() }).await });
+        yld().await;
+        h.abort();
+        yld().await;
+        drop(c2);
+        h2.abort();
+        yld().await;
+        assert!(dropped.load(SeqCst));
+        let (c36, j): (_, Arc<Job<u32>>) = (
+            Cache::<u32>::new(4, 1),
+            Arc::new((0, Arc::from("/o"), watch::channel(None).0)),
+        );
+        let mut rx = j.2.subscribe();
+        {
+            let mut i = c36.idx.lock().unwrap();
+            i.4 = 1;
+            i.0.insert(j.1.clone());
+        }
+        c36.sh(&j.1)
+            .write()
+            .unwrap()
+            .insert(j.1.clone(), Slot::Pending(j.clone()));
+        c36.total.fetch_add(1, SeqCst);
+        let g = Guard(
+            Arc::downgrade(&c36),
+            j,
+            Some(Box::pin(std::future::pending())),
+            false,
+        );
+        std::thread::spawn(move || drop(g)).join().unwrap();
         assert!(matches!(
-            cache.get_or_fetch("b", || counted(&calls, 2)).await,
-            Err(Error::Busy)
-        ));
-        first.await.unwrap().unwrap();
-        assert_eq!(
-            cache
-                .get_or_fetch("b", || counted(&calls, 2))
+            rx.wait_for(Option::is_some)
                 .await
+                .unwrap()
+                .as_ref()
                 .unwrap(),
-            2
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_invalidated_fetch_is_still_aborted_when_its_callers_go() {
-        let cache = Cache::new(8, 1);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let first = {
-            let cache = Arc::clone(&cache);
-            let calls = Arc::clone(&calls);
-            tokio::spawn(async move { cache.get_or_fetch("a", || counted(&calls, 1)).await })
-        };
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        cache.invalidate("a");
-        first.abort();
-        tokio::task::yield_now().await;
-        // The abandoned fetch gave its place back.
-        assert_eq!(
-            cache
-                .get_or_fetch("b", || counted(&calls, 2))
-                .await
-                .unwrap(),
-            2
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn pending_fetches_of_distinct_keys_are_capped() {
-        let cache = Cache::new(8, 2);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let spawn = |key: &'static str| {
-            let cache = Arc::clone(&cache);
-            let calls = Arc::clone(&calls);
-            tokio::spawn(async move { cache.get_or_fetch(key, || counted(&calls, 1)).await })
-        };
-        let (a, b) = (spawn("a"), spawn("b"));
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        assert!(matches!(
-            cache.get_or_fetch("c", || counted(&calls, 1)).await,
-            Err(Error::Busy)
+            Err(Error::Protocol { .. })
         ));
-        let joined = spawn("a");
-        a.await.unwrap().unwrap();
-        b.await.unwrap().unwrap();
-        joined.await.unwrap().unwrap();
-        assert!(cache.get_or_fetch("c", || counted(&calls, 1)).await.is_ok());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_fresh_fetch_replaces_the_value_unless_invalidated() {
-        let cache = Cache::new(8, usize::MAX);
-        let calls = Arc::new(AtomicUsize::new(0));
-        cache
-            .get_or_fetch("k", || counted(&calls, 1))
-            .await
-            .unwrap();
-        assert_eq!(
-            cache.fetch_fresh("k", || counted(&calls, 2)).await.unwrap(),
-            2
-        );
-        assert_eq!(cache.get("k"), Some(2));
-
-        let fresh = {
-            let cache = Arc::clone(&cache);
-            let calls = Arc::clone(&calls);
-            tokio::spawn(async move { cache.fetch_fresh("k", || counted(&calls, 3)).await })
-        };
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        cache.invalidate("k");
-        assert_eq!(fresh.await.unwrap().unwrap(), 3);
-        assert_eq!(
-            cache.get("k"),
-            None,
-            "a write after the refresh started wins"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn invalidate_tree_and_children_respect_prefix_boundaries() {
-        let cache = Cache::new(16, usize::MAX);
-        for key in ["/", "/a", "/a/1", "/a/b/2", "/ab", "/a_2"] {
-            cache.get_or_fetch(key, || fixed(1, TTL)).await.unwrap();
-        }
-        cache.invalidate_tree("/a");
-        assert_eq!(cache.get("/a"), None);
-        assert_eq!(cache.get("/a/1"), None);
-        assert_eq!(cache.get("/a/b/2"), None);
-        assert_eq!(cache.get("/ab"), Some(1));
-        assert_eq!(cache.get("/a_2"), Some(1));
-        assert_eq!(cache.get("/"), Some(1));
-
-        cache.invalidate_tree("/");
-        assert_eq!(cache.get("/"), None);
-        assert_eq!(cache.get("/ab"), None);
-        assert_eq!(cache.get("/a_2"), None);
-
-        // Single-pass invalidate_children from root and nested dir.
-        for key in ["/", "/w", "/w/sub", "/w/sub/c", "/w/sub2", "/w/f"] {
-            cache.get_or_fetch(key, || fixed(1, TTL)).await.unwrap();
-        }
-        cache.invalidate_children(Some("/w"), "/w/", &["sub", "f"]);
-        assert_eq!(cache.get("/w"), None);
-        assert_eq!(cache.get("/w/sub"), None);
-        assert_eq!(cache.get("/w/sub/c"), None);
-        assert_eq!(cache.get("/w/f"), None);
-        assert_eq!(cache.get("/w/sub2"), Some(1));
-        assert_eq!(cache.get("/"), Some(1));
-
-        // Root parent with links semantics (`parent = None`) preserves `"/"`.
-        for key in ["/", "/a", "/a/1", "/ab"] {
-            cache.get_or_fetch(key, || fixed(1, TTL)).await.unwrap();
-        }
-        cache.invalidate_children(None, "/", &["a"]);
-        assert_eq!(cache.get("/"), Some(1));
-        assert_eq!(cache.get("/a"), None);
-        assert_eq!(cache.get("/a/1"), None);
-        assert_eq!(cache.get("/ab"), Some(1));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn remove_if_matches_only_ready_values() {
-        let cache = Cache::new(8, usize::MAX);
-        let calls = Arc::new(AtomicUsize::new(0));
-        cache.get_or_fetch("k", || fixed(10, TTL)).await.unwrap();
-        cache.remove_if("k", |v| *v == 99);
-        assert_eq!(cache.get("k"), Some(10));
-        cache.remove_if("k", |v| *v == 10);
-        assert_eq!(cache.get("k"), None);
-
-        // A Pending slot is untouched by remove_if.
-        let pending = {
-            let cache = Arc::clone(&cache);
-            let calls = Arc::clone(&calls);
-            tokio::spawn(async move { cache.get_or_fetch("p", || counted(&calls, 7)).await })
-        };
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        cache.remove_if("p", |_| true);
-        assert_eq!(pending.await.unwrap().unwrap(), 7);
-        assert_eq!(cache.get("p"), Some(7));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn eviction_ignores_pending_slots_purges_expired_and_handles_capacity_one() {
-        // Pending fetches must not evict freshly stored Ready values.
-        let cache = Cache::new(1, usize::MAX);
-        let slow = |v| async move {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-            Ok((v, TTL))
-        };
-        let p1 = {
-            let cache = Arc::clone(&cache);
-            tokio::spawn(async move { cache.get_or_fetch("p1", || slow(1)).await })
-        };
-        let p2 = {
-            let cache = Arc::clone(&cache);
-            tokio::spawn(async move { cache.get_or_fetch("p2", || slow(2)).await })
-        };
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        cache.get_or_fetch("fast", || fixed(42, TTL)).await.unwrap();
-        assert_eq!(cache.get("fast"), Some(42));
-        p1.abort();
-        p2.abort();
-
-        // Capacity 1 replaces older entry with newer without panicking, and
-        // expired entries are purged before evicting live entries.
-        let cache = Cache::new(2, usize::MAX);
-        cache
-            .get_or_fetch("short", || fixed(1, Duration::from_secs(5)))
-            .await
-            .unwrap();
-        cache
-            .get_or_fetch("live", || fixed(2, Duration::from_secs(60)))
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        cache
-            .get_or_fetch("new", || fixed(3, Duration::from_secs(60)))
-            .await
-            .unwrap();
-        assert_eq!(cache.get("short"), None);
-        assert_eq!(cache.get("live"), Some(2));
-        assert_eq!(cache.get("new"), Some(3));
-
-        let cap1 = Cache::new(1, usize::MAX);
-        cap1.get_or_fetch("a", || fixed(1, Duration::from_secs(10)))
-            .await
-            .unwrap();
-        cap1.get_or_fetch("b", || fixed(2, Duration::from_secs(20)))
-            .await
-            .unwrap();
-        assert_eq!(cap1.get("a"), None);
-        assert_eq!(cap1.get("b"), Some(2));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn fetch_fresh_replaces_active_pending_and_failure_does_not_poison() {
-        let cache = Cache::new(8, usize::MAX);
-        let old = {
-            let cache = Arc::clone(&cache);
-            tokio::spawn(async move {
-                cache
-                    .get_or_fetch("k", || async {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        Ok((1, TTL))
-                    })
-                    .await
-            })
-        };
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        let fresh = {
-            let cache = Arc::clone(&cache);
-            tokio::spawn(async move {
-                cache
-                    .fetch_fresh("k", || async {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        Ok((2, TTL))
-                    })
-                    .await
-            })
-        };
-        tokio::time::sleep(Duration::from_millis(1)).await;
-        let joined = cache
-            .get_or_fetch("k", || async { Ok((99, TTL)) })
-            .await
-            .unwrap();
-        assert_eq!(joined, 2, "later callers join the fresh fetch");
-        assert_eq!(fresh.await.unwrap().unwrap(), 2);
-        assert_eq!(
-            old.await.unwrap().unwrap(),
-            1,
-            "original waiter still gets its answer"
-        );
-        assert_eq!(
-            cache.get("k"),
-            Some(2),
-            "older fetch finishing later must not overwrite fresh value"
-        );
-
-        let err = cache
-            .fetch_fresh("k", || async { Err(Error::RateLimited) })
-            .await;
-        assert!(matches!(err, Err(Error::RateLimited)));
-        assert_eq!(
-            cache.get("k"),
-            None,
-            "failed fetch_fresh does not poison slot"
-        );
-        assert_eq!(cache.get_or_fetch("k", || fixed(3, TTL)).await.unwrap(), 3);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn panicking_fetch_cleans_up_slot_and_outstanding() {
-        let cache: Arc<Cache<u32>> = Cache::new(8, 1);
-        let err = cache
-            .get_or_fetch("k", || async {
-                panic!("boom");
-            })
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::Protocol { .. }), "{err:?}");
-        assert_eq!(cache.outstanding.load(Ordering::Acquire), 0);
-        assert_eq!(cache.get_or_fetch("k", || fixed(7, TTL)).await.unwrap(), 7);
+        assert_eq!((c36.idx.lock().unwrap().4, c36.total.load(Acquire)), (0, 0));
     }
 }

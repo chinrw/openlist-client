@@ -1,47 +1,18 @@
-//! A client for the OpenList (formerly AList) HTTP API, built for storage
-//! providers that throttle, such as 115.
-//!
-//! The expensive requests are the ones OpenList forwards to the provider:
-//! `fs/link`, `fs/get` and forced refreshes. Listings are usually answered
-//! from OpenList's own cache. The client therefore
-//!
-//! - limits listings by how many are in flight and links by requests per
-//!   second, and halves either limit when the provider throttles (115's
-//!   770004, or a bare 500 on a link), recovering after 20 successes in a
-//!   row;
-//! - pauses every request after a 429 or 503 and gives up with
-//!   [`Error::RateLimited`] when the pause outlasts the wait budget;
-//! - keeps listings and links in memory and merges concurrent requests for
-//!   the same directory or file into one;
-//! - never fetches links while listing or walking, and answers
-//!   [`Client::stat`] from the parent's listing;
-//! - offers [`Listing::digest`] so a scanner can skip directories that have
-//!   not changed.
-//!
+//! OpenList (formerly AList) HTTP API client with per-class rate limits,
+//! in-memory caches, and guarded file transfers.
 //! ```no_run
 //! # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
 //! use openlist_client::{Client, Config};
-//!
-//! let config = Config::new("http://openlist.lan:5244".parse()?, "reader", "secret");
-//! let client = Client::new(config)?;
-//! let work = client.list("/media/works/RJ000001").await?;
-//! let stored_digest = None;
-//! if Some(work.digest()) != stored_digest {
-//!     for found in client.walk_from(work).await? {
-//!         println!("{} {}", found.path, found.entry.size);
-//!     }
-//! }
-//! # Ok(())
-//! # }
+//! let c = Client::new(Config::new("http://openlist.lan:5244".parse()?, "reader", "secret"))?;
+//! let w = c.list("/media/works/RJ000001").await?;
+//! for f in c.walk_from(w).await? { println!("{} {}", f.path, f.entry.size); }
+//! # Ok(()) }
 //! ```
-
 mod admission;
 mod cache;
 mod client;
 mod config;
 mod error;
-mod guard;
-mod limit;
 pub mod path;
 mod transfer;
 mod types;
