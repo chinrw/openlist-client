@@ -1,6 +1,7 @@
 use crate::Error;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::future::{Future, poll_fn};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
@@ -8,13 +9,32 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::{cmp::Reverse, mem, ops::Bound, pin::Pin, task::Poll, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
+#[derive(Default)]
+struct Fx(u64);
+impl Hasher for Fx {
+    fn write(&mut self, mut b: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        while let Some((c, r)) = b.split_first_chunk::<8>() {
+            self.0 = (self.0.rotate_left(5) ^ u64::from_ne_bytes(*c)).wrapping_mul(K);
+            b = r;
+        }
+        for &x in b {
+            self.0 = (self.0.rotate_left(5) ^ x as u64).wrapping_mul(K);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxMap<V> = HashMap<Arc<str>, Slot<V>, BuildHasherDefault<Fx>>;
 type Job<V> = (u64, Arc<str>, watch::Sender<Option<Result<V, Error>>>);
 type Res<V> = Result<(V, Duration), Error>;
 type Fut<V> = Pin<Box<dyn Future<Output = Res<V>> + Send>>;
 type Heap = BinaryHeap<Reverse<(Instant, u64, Arc<str>)>>;
 type Idx = (BTreeSet<Arc<str>>, Heap, usize, u64, usize);
 #[repr(align(64))]
-struct Shard<V>(RwLock<BTreeMap<Arc<str>, Slot<V>>>);
+struct Shard<V>(RwLock<FxMap<V>>);
 enum Slot<V> {
     Ready(u64, V, Instant),
     Pending(Arc<Job<V>>),
@@ -54,6 +74,7 @@ impl<V: Clone + Send + Sync + 'static> Drop for Guard<V> {
             && self.1.2.receiver_count() > 0
             && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
+            drop(idx); // INV-36: never hold idx across spawn/JoinHandle drop.
             rt.spawn(run_bg(Guard(self.0.clone(), self.1.clone(), None, true), f));
             return;
         }
@@ -72,7 +93,7 @@ async fn run_bg<V: Clone + Send + Sync + 'static>(mut g: Guard<V>, mut f: Fut<V>
         tokio::select! {
             out = poll_safe(&mut f, &g.1.1) => {
                 g.3 = false;
-                if let Some(c) = g.0.upgrade() { let _ = c.finish(&g.1, out, true); } else { let _ = g.1.2.send(Some(out.map(|(v, _)| v))); }
+                if let Some(c) = g.0.upgrade() { let _ = c.finish(&g.1, out); } else if g.1.2.receiver_count() > 0 { let _ = g.1.2.send(Some(out.map(|(v, _)| v))); }
                 return;
             }
             () = g.1.2.closed() => {
@@ -92,19 +113,17 @@ async fn run_bg<V: Clone + Send + Sync + 'static>(mut g: Guard<V>, mut f: Fut<V>
 impl<V: Clone + Send + Sync + 'static> Cache<V> {
     pub(crate) fn new(cap: usize, max_p: usize) -> Arc<Self> {
         Arc::new(Self {
-            shards: std::array::from_fn(|_| Shard(RwLock::new(BTreeMap::new()))),
+            shards: std::array::from_fn(|_| Shard(RwLock::new(FxMap::default()))),
             idx: Mutex::default(),
             total: AtomicUsize::new(0),
             cap,
             max_p,
         })
     }
-    fn sh(&self, k: &str) -> &RwLock<BTreeMap<Arc<str>, Slot<V>>> {
-        &self.shards[k
-            .bytes()
-            .fold(0usize, |a, b| a.wrapping_mul(31) ^ b as usize)
-            & 63]
-            .0
+    fn sh(&self, k: &str) -> &RwLock<FxMap<V>> {
+        let mut h = Fx::default();
+        h.write(k.as_bytes());
+        &self.shards[((h.0 >> 26) as usize) & 63].0
     }
     fn take(&self, idx: &mut Idx, k: &str, p: impl FnOnce(&Slot<V>) -> bool) -> Option<Slot<V>> {
         let mut m = self.sh(k).write().unwrap();
@@ -195,9 +214,9 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
         };
         let out = poll_safe(g.2.as_mut().unwrap(), &g.1.1).await;
         drop(g.2.take());
-        self.finish(&g.1, out, false)
+        self.finish(&g.1, out)
     }
-    fn finish(&self, j: &Job<V>, out: Res<V>, pub_all: bool) -> Result<V, Error> {
+    fn finish(&self, j: &Job<V>, out: Res<V>) -> Result<V, Error> {
         let (mut ev, mut idx) = (Vec::new(), self.idx.lock().unwrap());
         idx.4 -= 1;
         let mut m = self.sh(&j.1).write().unwrap();
@@ -234,7 +253,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
         }
         drop((idx, ev));
         let res = out.map(|(v, _)| v);
-        if pub_all || j.2.receiver_count() > 0 {
+        if j.2.receiver_count() > 0 {
             let _ = j.2.send(Some(res.clone()));
         }
         res
@@ -301,7 +320,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{collections::HashMap, sync::atomic::AtomicBool};
+    use std::sync::atomic::AtomicBool;
     use tokio::sync::oneshot;
 
     async fn yld() {
@@ -338,8 +357,11 @@ mod tests {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0x5EED_CA01u64);
         for &(cap, mp) in &[(1, 1), (4, 2)] {
-            let (c, act) = (Cache::<u32>::new(cap, mp), Arc::new(AtomicUsize::new(0)));
-            let mut mdl: HashMap<&str, (u32, Instant)> = HashMap::new();
+            let (c, act, mut mdl) = (
+                Cache::<u32>::new(cap, mp),
+                Arc::new(AtomicUsize::new(0)),
+                HashMap::<&str, (u32, Instant)>::new(),
+            );
             let mut fls: Vec<(
                 &str,
                 bool,
