@@ -1,5 +1,4 @@
-//! Shared black-box harness: fake OpenList server, raw TCP fault server, and
-//! deterministic SplitMix64 PRNG (`OPENLIST_TEST_SEED`).
+//! Shared black-box harness: fake OpenList server, raw TCP fault server, and PRNG.
 
 #![allow(dead_code)]
 
@@ -43,6 +42,9 @@ pub fn tag<T>(r: &Result<T, Error>) -> String {
     let Err(e) = r else { return "Ok".into() };
     format!("{e:?}").split([' ', '{']).next().unwrap().into()
 }
+pub fn ck<T>(r: &Result<T, Error>, exp: &str) {
+    assert_eq!(tag(r), exp);
+}
 pub struct Rng(pub u64, u64);
 impl Rng {
     pub fn new() -> Self {
@@ -62,12 +64,14 @@ impl Rng {
 }
 #[derive(Clone)]
 pub enum Reply {
-    Pass,
     Raw(u16, Option<(&'static str, String)>, Vec<u8>),
     Gate(Arc<Notify>, Arc<Notify>, Option<Box<Reply>>),
     Hook(Arc<dyn Fn(&mut Fake) + Send + Sync>),
 }
 impl Reply {
+    pub fn pass() -> Self {
+        Self::Hook(Arc::new(|_| {}))
+    }
     pub fn env(c: i64, m: &str, d: Value) -> Self {
         let b = serde_json::to_vec(&json!({"code": c, "message": m, "data": d})).unwrap();
         Self::Raw(200, Some(("content-type", "application/json".into())), b)
@@ -81,8 +85,8 @@ impl Reply {
     pub fn loc(st: u16, l: impl Into<String>) -> Self {
         Self::Raw(st, Some(("location", l.into())), vec![])
     }
-    pub fn gate(a: &Arc<Notify>, r: &Arc<Notify>, then: Option<Self>) -> Self {
-        Self::Gate(Arc::clone(a), Arc::clone(r), then.map(Box::new))
+    pub fn gate(a: &Arc<Notify>, r: &Arc<Notify>, t: Option<Self>) -> Self {
+        Self::Gate(Arc::clone(a), Arc::clone(r), t.map(Box::new))
     }
 }
 #[derive(Default)]
@@ -94,8 +98,8 @@ pub struct Fake {
     pub issued: usize,
     pub hits: HashMap<(String, String), usize>,
     pub reqs: Vec<(String, HeaderMap, Vec<u8>)>,
-    pub link_serial: usize,
-    in_flight: usize,
+    pub serial: usize,
+    pub flight: usize,
     pub peak: usize,
 }
 #[derive(Clone)]
@@ -114,7 +118,10 @@ impl Server {
     pub fn put(&self, p: &str, es: Vec<Value>) {
         self.st().tree.insert(p.into(), es);
     }
-    pub fn rep(&self, ep: &str, p: &str, n: usize, r: Reply) {
+    pub fn r1(&self, ep: &str, p: &str, r: Reply) {
+        self.rn(ep, p, 1, r);
+    }
+    pub fn rn(&self, ep: &str, p: &str, n: usize, r: Reply) {
         let mut s = self.st();
         let q = s.replies.entry((ep.into(), p.into())).or_default();
         (0..n).for_each(|_| q.push_back(r.clone()));
@@ -138,22 +145,29 @@ impl Server {
         self.cli(Auth::Token("tok".into()), f)
     }
 }
-
 pub async fn start() -> Server {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (port, st) = (l.local_addr().unwrap().port(), Arc::default());
-    let url = format!("http://127.0.0.1:{port}");
-    let srv = Server { st, url, port };
+    let (p, st) = (l.local_addr().unwrap().port(), Arc::default());
+    let (srv, app) = (
+        Server {
+            st,
+            url: format!("http://127.0.0.1:{p}"),
+            port: p,
+        },
+        Router::new(),
+    );
     srv.reset();
-    let app = Router::new().fallback(dispatch).with_state(srv.clone());
+    let app = app.fallback(dispatch).with_state(srv.clone());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
     srv
 }
-pub async fn raw_tcp(scripts: Vec<Vec<(Duration, Vec<u8>)>>) -> (String, Arc<AtomicUsize>) {
+pub async fn raw_tcp(sc: Vec<Vec<(Duration, Vec<u8>)>>) -> (String, Arc<AtomicUsize>) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", l.local_addr().unwrap());
-    let hits = Arc::new(AtomicUsize::new(0));
-    let (hc, mut q) = (Arc::clone(&hits), VecDeque::from(scripts));
+    let (u, h) = (
+        format!("http://{}", l.local_addr().unwrap()),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (hc, mut q) = (Arc::clone(&h), VecDeque::from(sc));
     let last = q.back().cloned().unwrap_or_default();
     tokio::spawn(async move {
         while let Ok((mut s, _)) = l.accept().await {
@@ -169,19 +183,18 @@ pub async fn raw_tcp(scripts: Vec<Vec<(Duration, Vec<u8>)>>) -> (String, Arc<Ato
             }
         }
     });
-    (url, hits)
+    (u, h)
 }
 fn env(c: i64, m: &str, d: Value) -> Response {
     Json(json!({"code": c, "message": m, "data": d})).into_response()
 }
-fn raw_res(st: u16, hdr: Option<(&'static str, String)>, body: Vec<u8>) -> Response {
+fn raw(st: u16, hdr: Option<(&'static str, String)>, body: Vec<u8>) -> Response {
     let mut r = (StatusCode::from_u16(st).unwrap(), body).into_response();
     if let Some((k, v)) = hdr {
         r.headers_mut().append(k, v.parse().unwrap());
     }
     r
 }
-
 async fn dispatch(
     State(srv): State<Server>,
     OriginalUri(uri): OriginalUri,
@@ -189,8 +202,8 @@ async fn dispatch(
     h: HeaderMap,
     b: Bytes,
 ) -> Response {
-    let raw = uri.path().to_owned();
-    let rel = raw.strip_prefix("/openlist").unwrap_or(&raw);
+    let rp = uri.path().to_owned();
+    let rel = rp.strip_prefix("/openlist").unwrap_or(&rp);
     let v: Value = serde_json::from_slice(&b).unwrap_or_default();
     let sf = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
     let hdr = |k| h.get(k).and_then(|x| x.to_str().ok());
@@ -207,31 +220,31 @@ async fn dispatch(
         (&Method::GET, p) if p.starts_with("/files/") => ("file", p[6..].into(), false),
         (&Method::GET, p) if p.starts_with("/d/") => ("d", p[2..].into(), false),
         (&Method::GET, p) if p.starts_with("/raw/") => ("raw", p[4..].into(), false),
-        _ => ("any", raw.clone(), false),
+        _ => ("any", rp.clone(), false),
     };
-    let mut taken = {
+    let mut t = {
         let mut s = srv.st();
-        s.reqs.push((raw, h.clone(), b.to_vec()));
+        s.reqs.push((rp, h.clone(), b.to_vec()));
         if ep == "list" {
-            s.in_flight += 1;
-            s.peak = s.peak.max(s.in_flight);
+            s.flight += 1;
+            s.peak = s.peak.max(s.flight);
         }
         let k = (ep.to_owned(), key.clone());
         *s.hits.entry(k.clone()).or_default() += 1;
         s.replies.get_mut(&k).and_then(VecDeque::pop_front)
     };
-    if let Some(Reply::Gate(a, r, n)) = taken {
+    if let Some(Reply::Gate(a, r, n)) = t {
         a.notify_one();
         r.notified().await;
-        taken = n.map(|x| *x);
+        t = n.map(|x| *x);
     }
     let mut s = srv.st();
     if ep == "list" {
-        s.in_flight -= 1;
+        s.flight -= 1;
     }
-    match taken {
+    match t {
         Some(Reply::Hook(f)) => f(&mut s),
-        Some(Reply::Raw(st, hdr, body)) => return raw_res(st, hdr, body),
+        Some(Reply::Raw(st, hdr, b)) => return raw(st, hdr, b),
         _ => {}
     }
     let tok = hdr(header::AUTHORIZATION);
@@ -274,8 +287,8 @@ async fn dispatch(
             env(200, "ok", d)
         }
         "link" if found.is_some() => {
-            s.link_serial += 1;
-            let u = format!("{}/files{key}?serial={}", srv.url, s.link_serial);
+            s.serial += 1;
+            let u = format!("{}/files{key}?serial={}", srv.url, s.serial);
             env(200, "ok", json!({"url": u, "header": {"User-Agent": [UA]}}))
         }
         "link" => nf(),
@@ -290,11 +303,10 @@ async fn dispatch(
                 return nf();
             };
             es.retain(|e| !ns.iter().any(|n| e["name"] == *n));
-            let base = key.trim_end_matches('/').to_owned();
+            let b = key.trim_end_matches('/').to_owned();
             for n in &ns {
-                let r = format!("{base}/{n}");
-                s.tree
-                    .retain(|k, _| k != &r && !k.starts_with(&format!("{r}/")));
+                let (r, p) = (format!("{b}/{n}"), format!("{b}/{n}/"));
+                s.tree.retain(|k, _| k != &r && !k.starts_with(&p));
             }
             env(200, "ok", Value::Null)
         }
@@ -306,13 +318,12 @@ async fn dispatch(
             };
             let i: usize = r[6..r.len() - 1].parse().unwrap();
             let cr = format!("bytes {i}-{}/{}", out.len() - 1, out.len());
-            raw_res(206, Some(("content-range", cr)), out[i..].to_vec())
+            raw(206, Some(("content-range", cr)), out[i..].to_vec())
         }
-        "d" if found.is_some() => raw_res(
-            302,
-            Some(("location", format!("{}/raw{key}", srv.other()))),
-            vec![],
-        ),
+        "d" if found.is_some() => {
+            let l = format!("{}/raw{key}", srv.other());
+            raw(302, Some(("location", l)), vec![])
+        }
         "d" => StatusCode::NOT_FOUND.into_response(),
         "raw" => format!("contents of {key}").into_response(),
         _ => "ok".into_response(),

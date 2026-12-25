@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use common::{Reply, Rng, Server, USER, ent, gate, ms, pw, raw_tcp, start, tag, u};
+use common::{Reply, Rng, USER, ck, ent, gate, ms, pw, raw_tcp, start, u};
 use openlist_client::{Auth, Client, Config, Entry, Error, ErrorKind as EK, Listing};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,18 +28,18 @@ fn item(n: &str, is_dir: bool) -> Entry {
 fn lr(c: Value, tot: usize) -> Reply {
     Reply::env(200, "ok", json!({"content": c, "total": tot}))
 }
-fn ck<T>(r: &Result<T, Error>, exp: &str) {
-    assert_eq!(tag(r), exp);
-}
 fn sp_l(c: &Client, p: &'static str) -> tokio::task::JoinHandle<Result<Arc<Listing>, Error>> {
     let x = c.clone();
     tokio::spawn(async move { x.list(p).await })
 }
-fn r1(s: &Server, e: &str, p: &str, r: Reply) {
-    s.rep(e, p, 1, r);
-}
-fn rn(s: &Server, e: &str, p: &str, n: usize, r: Reply) {
-    s.rep(e, p, n, r);
+fn lst(path: String, entries: Vec<Entry>) -> Arc<Listing> {
+    let (provider, fetched_at) = ("F".into(), Instant::now());
+    Arc::new(Listing {
+        path,
+        entries,
+        provider,
+        fetched_at,
+    })
 }
 
 #[tokio::test]
@@ -47,7 +47,7 @@ async fn auth_and_pagination() {
     let srv = start().await;
     srv.put("/w", vec![ent("a.mp3", false, 1)]);
     let (a, r) = gate();
-    r1(&srv, "login", "/", Reply::gate(&a, &r, None));
+    srv.r1("login", "/", Reply::gate(&a, &r, None));
     let c = srv.cli(pw(), |_| {});
     let x = c.clone();
     let j =
@@ -60,7 +60,7 @@ async fn auth_and_pagination() {
 
     srv.st().tokens.clear();
     let (a, r) = gate();
-    r1(&srv, "login", "/", Reply::gate(&a, &r, None));
+    srv.r1("login", "/", Reply::gate(&a, &r, None));
     c.clear_caches();
     let ps: Vec<_> = (0..5)
         .map(|i| {
@@ -77,11 +77,11 @@ async fn auth_and_pagination() {
     a.notified().await;
     r.notify_one();
     assert!(j.await.unwrap().iter().all(Result::is_ok) && srv.st().issued == 2);
-    rn(&srv, "list", "/p1", 2, Reply::env(401, "exp", Value::Null));
+    srv.rn("list", "/p1", 2, Reply::env(401, "exp", Value::Null));
     ck(&c.list("/p1").await, "Api");
     assert_eq!(srv.st().issued, 3);
 
-    rn(&srv, "login", "/", 2, Reply::st(500, "flaky"));
+    srv.rn("login", "/", 2, Reply::st(500, "flaky"));
     assert!(srv.cli(pw(), |_| {}).list("/w").await.is_ok() && srv.st().issued == 4);
     let bad = Auth::Password {
         username: USER.into(),
@@ -100,7 +100,7 @@ async fn auth_and_pagination() {
         pc.list("/w").await.unwrap(),
         pc.get("/w/a.mp3").await.unwrap(),
     );
-    let _ = pc.link("/w/a.mp3").await.unwrap();
+    pc.link("/w/a.mp3").await.unwrap();
     pc.put_bytes("/w/b", Bytes::from_static(b"x"))
         .await
         .unwrap();
@@ -111,14 +111,14 @@ async fn auth_and_pagination() {
     }
 
     // BUG-01: lockout fast-fail + HTTP 429 retry when budget >= pause
-    r1(&srv, "login", "/", Reply::env(429, "lock", Value::Null));
+    srv.r1("login", "/", Reply::env(429, "lock", Value::Null));
     let lc = srv.cli(pw(), |g| g.cooldown_budget = ms(50));
     let b0 = srv.hits("login", "/");
     ck(&lc.list("/w").await, "RateLimited");
     assert!(lc.limits().cooldown >= Duration::from_secs(50));
     ck(&lc.list("/w").await, "RateLimited");
     assert_eq!(srv.hits("login", "/"), b0 + 1);
-    r1(&srv, "login", "/", Reply::st(429, "wait"));
+    srv.r1("login", "/", Reply::st(429, "wait"));
     let okc = srv.cli(pw(), |g| {
         g.retry_delay = ms(15);
         g.cooldown_budget = ms(200);
@@ -148,7 +148,7 @@ async fn auth_and_pagination() {
         })
         .collect();
     assert_eq!(fl, [(1, true), (2, false), (3, false)]);
-    r1(&srv, "list", "/p", Reply::st(502, "gw"));
+    srv.r1("list", "/p", Reply::st(502, "gw"));
     ck(&pc.refresh("/p").await, "Http");
     assert_eq!(srv.hits("list", "/p"), 7);
 
@@ -161,23 +161,19 @@ async fn auth_and_pagination() {
     }));
     for rep in [h1, h2, lr(json!([]), 5)] {
         seed();
-        r1(&srv, "list", "/p", Reply::Pass);
-        r1(&srv, "list", "/p", rep);
+        srv.r1("list", "/p", Reply::pass());
+        srv.r1("list", "/p", rep);
         let e = pc.list("/p").await.unwrap_err();
         assert!(matches!(e, Error::Incomplete { .. }) && e.kind() == EK::Unavailable);
     }
-    r1(&srv, "list", "/n0", lr(Value::Null, 0));
-    r1(&srv, "list", "/n2", lr(Value::Null, 2));
+    srv.r1("list", "/n0", lr(Value::Null, 0));
+    srv.r1("list", "/n2", lr(Value::Null, 2));
     assert!(pc.list("/n0").await.unwrap().entries.is_empty());
     ck(&pc.list("/n2").await, "Incomplete");
 
     for b in ["", ".", "..", "a/b", "a\\b", "a\0b"] {
-        r1(
-            &srv,
-            "list",
-            "/bad",
-            lr(json!([{"name": b, "size": 1, "is_dir": false}]), 1),
-        );
+        let d = json!([{"name": b, "size": 1, "is_dir": false}]);
+        srv.r1("list", "/bad", lr(d, 1));
         ck(&pc.list("/bad").await, "InvalidPath");
     }
     srv.put("/bad", vec![ent("ok", false, 1)]);
@@ -185,35 +181,29 @@ async fn auth_and_pagination() {
     let n1 = json!({"name": "a", "size": -1, "is_dir": false});
     let bt = json!({"name": "a", "size": 1, "is_dir": false, "modified": "bad"});
     for (p, o) in [("/neg", n1), ("/bt", bt)] {
-        r1(&srv, "list", p, lr(json!([o]), 1));
+        srv.r1("list", p, lr(json!([o]), 1));
         ck(&pc.list(p).await, "Protocol");
     }
     let mt = json!({"name":"h","size":7,"is_dir":false,"modified":"0001-01-01T00:00:00Z","hash_info":{"md5":"a"}});
-    r1(&srv, "list", "/m", lr(json!([mt]), 1));
+    srv.r1("list", "/m", lr(json!([mt]), 1));
     let m = pc.list("/m").await.unwrap();
     assert_eq!(
         (m.entries[0].modified, m.entries[0].hashes["md5"].as_str()),
         (None, "a")
     );
 
-    r1(
-        &srv,
+    srv.r1(
         "list",
         "/r",
         Reply::loc(302, format!("{}/files/s", srv.url)),
     );
-    r1(&srv, "list", "/u", Reply::env(403, "no", Value::Null));
-    rn(&srv, "list", "/t", 2, Reply::st(502, "gw"));
+    srv.r1("list", "/u", Reply::env(403, "no", Value::Null));
+    srv.rn("list", "/t", 2, Reply::st(502, "gw"));
     srv.put("/t", vec![]);
-    r1(&srv, "list", "/j", Reply::st(200, "SEC_JSON{"));
+    srv.r1("list", "/j", Reply::st(200, "SEC_JSON{"));
     ck(&pc.list("/r").await, "Http");
-    assert_eq!(
-        (
-            pc.list("/u").await.unwrap_err().kind(),
-            srv.hits("list", "/u")
-        ),
-        (EK::Upstream, 1)
-    );
+    let eu = pc.list("/u").await.unwrap_err();
+    assert_eq!((eu.kind(), srv.hits("list", "/u")), (EK::Upstream, 1));
     assert!(pc.list("/t").await.is_ok() && srv.hits("list", "/t") == 3);
     assert!(!format!("{:?}", pc.list("/j").await.unwrap_err()).contains("SEC_JSON"));
 }
@@ -257,10 +247,9 @@ async fn size_caps_cooldown_and_cache() {
             .await;
         let _ = s.write_all(&[b'x'; 128]).await;
         for _ in 0..200 {
-            if s.write_all(b"\r\n8000\r\n").await.is_err() {
-                break;
-            }
-            if s.write_all(&[b'y'; 32768]).await.is_err() {
+            if s.write_all(b"\r\n8000\r\n").await.is_err()
+                || s.write_all(&[b'y'; 32768]).await.is_err()
+            {
                 break;
             }
             sc.fetch_add(1, Ordering::SeqCst);
@@ -280,11 +269,10 @@ async fn size_caps_cooldown_and_cache() {
         (g.retry_delay, g.cooldown_budget, g.listing_ttl) = (ms(15), ms(200), ms(0));
         g.list_concurrency = 2;
     });
-    r1(&srv, "list", "/a", Reply::st(429, "slow"));
+    srv.r1("list", "/a", Reply::st(429, "slow"));
     assert!(c.list("/a").await.is_ok());
     let (a, r) = gate();
-    r1(
-        &srv,
+    srv.r1(
         "list",
         "/d",
         Reply::gate(&a, &r, Some(Reply::ra(429, "300"))),
@@ -292,12 +280,10 @@ async fn size_caps_cooldown_and_cache() {
     let c2 = srv.tok(|g| {
         (g.retry_delay, g.cooldown_budget) = (ms(200), ms(300));
     });
-    let inf = tokio::spawn({
-        let x = c2.clone();
-        async move { x.refresh("/d").await }
-    });
+    let x = c2.clone();
+    let inf = tokio::spawn(async move { x.refresh("/d").await });
     a.notified().await;
-    r1(&srv, "list", "/a", Reply::st(429, "short"));
+    srv.r1("list", "/a", Reply::st(429, "short"));
     ck(&c2.refresh("/a").await, "Http");
     let w = sp_l(&c2, "/b");
     tokio::time::sleep(ms(15)).await;
@@ -306,23 +292,18 @@ async fn size_caps_cooldown_and_cache() {
     ck(&w.await.unwrap(), "RateLimited");
     assert!(t0.elapsed() < ms(120));
     ck(&inf.await.unwrap(), "RateLimited");
-    rn(&srv, "list", "/a", 3, Reply::ra(503, "301"));
+    srv.rn("list", "/a", 3, Reply::ra(503, "301"));
     ck(&c.list("/a").await, "RateLimited");
-    rn(&srv, "login", "/", 3, Reply::ra(429, "301"));
-    ck(
-        &srv.cli(pw(), |g| g.cooldown_budget = ms(50))
-            .list("/a")
-            .await,
-        "RateLimited",
-    );
+    srv.rn("login", "/", 3, Reply::ra(429, "301"));
+    let oc = srv.cli(pw(), |g| g.cooldown_budget = ms(50));
+    ck(&oc.list("/a").await, "RateLimited");
 
     let c3 = srv.tok(|g| {
         (g.list_concurrency, g.listing_ttl) = (2, ms(0));
     });
-    rn(&srv, "list", "/th", 3, Reply::env(500, "bare", Value::Null));
+    srv.rn("list", "/th", 3, Reply::env(500, "bare", Value::Null));
     assert!(c3.list("/th").await.is_err() && c3.limits().list_window == 2);
-    rn(
-        &srv,
+    srv.rn(
         "list",
         "/th",
         3,
@@ -337,7 +318,7 @@ async fn size_caps_cooldown_and_cache() {
         (2, 1000.0)
     );
     let (a2, r2) = gate();
-    r1(&srv, "list", "/th", Reply::gate(&a2, &r2, None));
+    srv.r1("list", "/th", Reply::gate(&a2, &r2, None));
     let c4 = srv.tok(|g| g.list_concurrency = 1);
     let h = sp_l(&c4, "/th");
     a2.notified().await;
@@ -358,7 +339,7 @@ async fn size_caps_cooldown_and_cache() {
     let _ = (cc.list("/x").await.unwrap(), cc.list("/w").await.unwrap());
     assert_eq!(srv.hits("list", "/w"), 2);
     let (a, r) = gate();
-    r1(&srv, "list", "/w", Reply::gate(&a, &r, None));
+    srv.r1("list", "/w", Reply::gate(&a, &r, None));
     cc.invalidate_listing("/w");
     let inf = sp_l(&cc, "/w");
     a.notified().await;
@@ -436,7 +417,7 @@ async fn walk_oracle_and_inv() {
         tree.iter().for_each(|(k, v)| srv.put(k, v.clone()));
         fails
             .iter()
-            .for_each(|f| rn(&srv, "list", f, 4, Reply::env(403, "no", Value::Null)));
+            .for_each(|f| srv.rn("list", f, 4, Reply::env(403, "no", Value::Null)));
         let (mut ee, mut ea, mut ef, mut el) = (vec![], vec![], vec![], vec![]);
         let mut q = VecDeque::from(["/r".to_owned()]);
         while let Some(d) = q.pop_front() {
@@ -508,13 +489,9 @@ async fn walk_oracle_and_inv() {
         tc.walk_partial("/miss", |_| {}).await.unwrap().failed.len(),
         1
     );
-    r1(&srv, "list", "/stop", Reply::ra(429, "300"));
-    ck(
-        &srv.tok(|g| g.cooldown_budget = ms(50))
-            .walk_partial("/stop", |_| {})
-            .await,
-        "RateLimited",
-    );
+    srv.r1("list", "/stop", Reply::ra(429, "300"));
+    let sc = srv.tok(|g| g.cooldown_budget = ms(50));
+    ck(&sc.walk_partial("/stop", |_| {}).await, "RateLimited");
     ck(
         &srv.cli(Auth::Token("bad".into()), |_| {})
             .walk_partial("/stop", |_| {})
@@ -524,17 +501,9 @@ async fn walk_oracle_and_inv() {
     let es: Vec<_> = (0..2000)
         .flat_map(|i| [item(&format!("d{i}"), false), item(&format!("d{i}"), false)])
         .collect();
-    let (mut n, path, provider, fetched_at) = (0, "/big".into(), "F".into(), Instant::now());
+    let mut n = 0;
     let pwalk = tc
-        .walk_partial_from(
-            Arc::new(Listing {
-                path,
-                entries: es,
-                provider,
-                fetched_at,
-            }),
-            |_| n += 1,
-        )
+        .walk_partial_from(lst("/big".into(), es), |_| n += 1)
         .await
         .unwrap();
     assert!(
@@ -544,7 +513,7 @@ async fn walk_oracle_and_inv() {
     // INV-09
     for i in 0..4 {
         let p = format!("/f{i}");
-        r1(&srv, "list", &p, Reply::ra(429, "3600"));
+        srv.r1("list", &p, Reply::ra(429, "3600"));
         let c = srv.tok(|g| {
             (g.cooldown_budget, g.retry_delay) = (ms(20), ms(350));
         });
@@ -552,12 +521,7 @@ async fn walk_oracle_and_inv() {
         ck(&c.list(&p).await, "RateLimited");
         assert!(t0.elapsed() < ms(100));
     }
-    r1(
-        &srv,
-        "put",
-        "/big",
-        Reply::ra(429, "99999999999999999999999"),
-    );
+    srv.r1("put", "/big", Reply::ra(429, "99999999999999999999999"));
     let bc = srv.tok(|g| g.cooldown_budget = Duration::from_secs(100_000));
     ck(
         &bc.put_bytes("/big", Bytes::from_static(b"a")).await,
@@ -573,25 +537,22 @@ async fn walk_oracle_and_inv() {
     .await;
     let mut tcfg = Config::with_token(u(&ru), "tok");
     tcfg.cooldown_budget = ms(850);
-    ck(
-        &Client::new(tcfg)
-            .unwrap()
-            .put_bytes("/s", Bytes::from_static(b"x"))
-            .await,
-        "RateLimited",
-    );
+    let tr = Client::new(tcfg)
+        .unwrap()
+        .put_bytes("/s", Bytes::from_static(b"x"))
+        .await;
+    ck(&tr, "RateLimited");
 
     // INV-11, INV-22, INV-26, INV-28, INV-30, INV-31
     srv.put("/slow", vec![]);
     srv.put("/q", vec![]);
     let (a, r) = gate();
-    r1(&srv, "list", "/slow", Reply::gate(&a, &r, None));
-    r1(&srv, "link", "/trig", Reply::ra(429, "3600"));
+    srv.r1("list", "/slow", Reply::gate(&a, &r, None));
+    srv.r1("link", "/trig", Reply::ra(429, "3600"));
     let ic = srv.tok(|g| {
         (g.list_concurrency, g.max_api_requests, g.cooldown_budget) = (1, 4, ms(50));
     });
-    let h = sp_l(&ic, "/slow");
-    a.notified().await;
+    let (h, _) = (sp_l(&ic, "/slow"), a.notified().await);
     let q = sp_l(&ic, "/q");
     tokio::time::sleep(ms(20)).await;
     ck(&ic.link("/trig").await, "RateLimited");
@@ -601,14 +562,16 @@ async fn walk_oracle_and_inv() {
     );
     r.notify_one();
     let _ = h.await;
-    let nfm = [
+    for (i, msg) in [
         "object\nnot found",
         "object <b>not found</b>",
         "<p>object\t not\r\nfound</p>",
-    ];
-    for (i, msg) in nfm.iter().enumerate() {
+    ]
+    .iter()
+    .enumerate()
+    {
         let p = format!("/nf{i}");
-        r1(&srv, "list", &p, Reply::env(500, msg, Value::Null));
+        srv.r1("list", &p, Reply::env(500, msg, Value::Null));
         assert_eq!(tc.list(&p).await.unwrap_err().kind(), EK::NotFound);
     }
     srv.put("/cold", vec![ent("o", false, 1)]);
@@ -625,35 +588,27 @@ async fn walk_oracle_and_inv() {
         {"name": "y0", "size": 3, "is_dir": false, "modified": "0000-01-01T00:00:00Z"},
         {"name": "y9", "size": 4, "is_dir": false, "modified": "9999-12-31T23:59:59.999999999Z"},
     ]);
-    r1(&srv, "list", "/dt", lr(dts, 4));
+    srv.r1("list", "/dt", lr(dts, 4));
     let l = tc.list("/dt").await.unwrap();
     assert!(l.entries.len() == 4 && l.find("n").unwrap().modified.is_none());
     assert!(l.find("y0").unwrap().modified.is_none());
     for bad in ["/../esc", "/a\\b", "/.", "/a/\0b"] {
         for entries in [vec![], vec![item("ok", false)]] {
-            let (path, provider, fetched_at) = (bad.into(), "F".into(), Instant::now());
-            let root = Arc::new(Listing {
-                path,
-                entries,
-                provider,
-                fetched_at,
-            });
+            let root = lst(bad.into(), entries);
             let mut n = 0;
             ck(&tc.walk_from(root.clone()).await, "InvalidPath");
             ck(&tc.walk_partial_from(root, |_| n += 1).await, "InvalidPath");
             assert_eq!(n, 0);
         }
     }
-    r1(
-        &srv,
+    srv.r1(
         "login",
         "/",
         Reply::env(400, "object not found", Value::Null),
     );
     let el = srv.cli(pw(), |_| {}).list("/w").await.unwrap_err();
     assert!(matches!(el, Error::Login { .. }) && el.kind() != EK::NotFound);
-    r1(
-        &srv,
+    srv.r1(
         "login",
         "/",
         Reply::env(200, "ok", json!({"token": "bad\ntok"})),
@@ -670,7 +625,7 @@ async fn walk_oracle_and_inv() {
 #[tokio::test(start_paused = true)]
 async fn inv38_cumulative_cooldown_budget() {
     let srv = start().await;
-    rn(&srv, "list", "/c38", 3, Reply::ra(429, "1"));
+    srv.rn("list", "/c38", 3, Reply::ra(429, "1"));
     let c = srv.tok(|g| {
         g.cooldown_budget = ms(1500);
         g.retry_delay = Duration::from_secs(10);
