@@ -1,36 +1,42 @@
-import importlib.machinery, importlib.util, json, os, pathlib, random, socket, threading, time, unittest, urllib.parse
+import importlib.machinery as im, importlib.util as iu, json, os, pathlib, random, signal, socket, threading, time, unittest, urllib.parse as up
 
-
-def _load_uploader():
+def _load():
     try:
         from openlist_client import Uploader
         return Uploader
     except ModuleNotFoundError:
         root = pathlib.Path(__file__).resolve().parents[2]
-        for profile in ("debug", "release"):
-            so = root / "target" / profile / "libopenlist_client.so"
+        for p in ("debug", "release"):
+            so = root / "target" / p / "libopenlist_client.so"
             if so.is_file():
-                loader = importlib.machinery.ExtensionFileLoader("openlist_client", str(so))
-                spec = importlib.util.spec_from_loader("openlist_client", loader)
-                mod = importlib.util.module_from_spec(spec)
-                loader.exec_module(mod)
+                ldr = im.ExtensionFileLoader("openlist_client", str(so))
+                mod = iu.module_from_spec(iu.spec_from_loader("openlist_client", ldr))
+                ldr.exec_module(mod)
                 return mod.Uploader
         raise
 
-Uploader = _load_uploader()
+Uploader = _load()
 
-class _ScriptedServer:
+def _http(st, body, ct="application/json", extra=None):
+    raw = body.encode() if isinstance(body, str) else body
+    hdrs = [f"HTTP/1.1 {st} X", f"Content-Type: {ct}", f"Content-Length: {len(raw)}", "Connection: close"]
+    hdrs += [f"{k}: {v}" for k, v in (extra or {}).items()]
+    return ("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii") + raw
+
+def _json(code, msg="success", data=None):
+    return _http(200, json.dumps({"code": code, "message": msg, "data": data}))
+
+class _Server:
     def __init__(self):
-        self.handler, self.requests = (lambda _r: _json(200)), []
+        self.handler, self.reqs = (lambda _r: _json(200)), []
         self._lock, self._stop = threading.Lock(), threading.Event()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.bind(("127.0.0.1", 0)); self._sock.listen(16); self._sock.settimeout(0.05)
-        h, p = self._sock.getsockname()
-        self.url = f"http://{h}:{p}"
+        self.url = f"http://{self._sock.getsockname()[0]}:{self._sock.getsockname()[1]}"
         self._t = threading.Thread(target=self._serve, daemon=True); self._t.start()
 
-    def reset(self, handler):
-        with self._lock: self.requests.clear(); self.handler = handler
+    def reset(self, fn):
+        with self._lock: self.reqs.clear(); self.handler = fn
 
     def _serve(self):
         while not self._stop.is_set():
@@ -45,59 +51,43 @@ class _ScriptedServer:
                 end = buf.index(b"\r\n\r\n")
                 lines = bytes(buf[:end]).decode("iso-8859-1").split("\r\n")
                 method, target, _ = lines[0].split(" ", 2)
-                hdrs = {k.strip().lower(): v.strip() for k, v in (l.split(":", 1) for l in lines[1:])}
-                body, cl = bytearray(buf[end + 4:]), int(hdrs.get("content-length", "0"))
+                hs = {k.strip().lower(): v.strip() for k, v in (l.split(":", 1) for l in lines[1:])}
+                body, cl = bytearray(buf[end + 4:]), int(hs.get("content-length", "0"))
                 while len(body) < cl and (ch := conn.recv(cl - len(body))): body.extend(ch)
-                req = {"method": method, "target": target, "headers": hdrs, "body": bytes(body[:cl])}
-                with self._lock: self.requests.append(req); fn = self.handler
-                if (reply := fn(req)) is not None: conn.sendall(reply)
+                req = {"method": method, "target": target, "headers": hs, "body": bytes(body[:cl])}
+                with self._lock: self.reqs.append(req); fn = self.handler
+                if (rep := fn(req)) is not None: conn.sendall(rep)
 
     def close(self):
-        self._stop.set(); self._sock.close(); self._t.join(timeout=5.0)
-
-def _http(st, body, ct="application/json", extra=None):
-    raw = body.encode() if isinstance(body, str) else body
-    hdrs = [f"HTTP/1.1 {st} X", f"Content-Type: {ct}", f"Content-Length: {len(raw)}", "Connection: close"]
-    if extra: hdrs.extend(f"{k}: {v}" for k, v in extra.items())
-    return ("\r\n".join(hdrs) + "\r\n\r\n").encode("ascii") + raw
-
-def _json(code, message="success", data=None):
-    return _http(200, json.dumps({"code": code, "message": message, "data": data}))
-
+        self._stop.set(); self._sock.close(); self._t.join(5.0)
 
 class UploaderInvariantTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.server = _ScriptedServer()
+        cls.srv = _Server()
         cls.seed = int(os.environ.get("OPENLIST_TEST_SEED", "68402026001"))
 
     @classmethod
     def tearDownClass(cls):
-        cls.server.close()
+        cls.srv.close()
 
-    # I-39, BUG-31
-    def test_constructor_and_input_validation(self):
-        for bad_url in ("not-a-url", "ftp://127.0.0.1:5244", "http://u:p@127.0.0.1:5244", "http://u@127.0.0.1:5244"):
-            with self.assertRaises(ValueError) as ctx:
-                Uploader(bad_url, "tok")
-            self.assertIn(str(ctx.exception), ("invalid OpenList URL", "invalid OpenList settings"))
-        for bad_tok in ("", "tok\n", "tok\r\nX: 1", "tok\0"):
-            with self.assertRaises(ValueError) as ctx:
-                Uploader(self.server.url, bad_tok)
-            self.assertEqual(str(ctx.exception), "invalid OpenList settings")
-        self.server.reset(lambda _r: _json(200))
-        u = Uploader(self.server.url, "tok")
-        for bad_path in ("/", "/a/../b", "/a\\b", "/a/\0b"):
-            with self.assertRaises(RuntimeError) as ctx:
-                u.put_bytes(bad_path, b"x")
-            self.assertEqual(str(ctx.exception), "openlist_put_failed")
-        for bad_data in ("not-bytes", 123):
-            with self.assertRaises(TypeError):
-                u.put_bytes("/dir/a", bad_data)
-        self.assertEqual(len(self.server.requests), 0)
+    def test_validation(self):  # I-39, BUG-31
+        for bad in ("not-a-url", "ftp://127.0.0.1:5244", "http://u:p@127.0.0.1:5244", "http://u@127.0.0.1:5244"):
+            with self.assertRaises(ValueError) as cx: Uploader(bad, "tok")
+            self.assertIn(str(cx.exception), ("invalid OpenList URL", "invalid OpenList settings"))
+        for bad in ("", "tok\n", "tok\r\nX: 1", "tok\0"):
+            with self.assertRaises(ValueError) as cx: Uploader(self.srv.url, bad)
+            self.assertEqual(str(cx.exception), "invalid OpenList settings")
+        self.srv.reset(lambda _r: _json(200))
+        u = Uploader(self.srv.url, "tok")
+        for p in ("/", "/a/../b", "/a\\b", "/a/\0b"):
+            with self.assertRaises(RuntimeError) as cx: u.put_bytes(p, b"x")
+            self.assertEqual(str(cx.exception), "openlist_put_failed")
+        for d in ("not-bytes", 123):
+            with self.assertRaises(TypeError): u.put_bytes("/dir/a", d)
+        self.assertEqual(self.srv.reqs, [])
 
-    # I-40
-    def test_put_wire_contract_and_binary_fuzz(self):
+    def test_wire_contract_and_fuzz(self):  # I-40
         rng = random.Random(self.seed)
         cases = [
             ("", "/dir/海报 1+%23.jpg", "/dir/海报 1+%23.jpg", None, False),
@@ -105,92 +95,83 @@ class UploaderInvariantTest(unittest.TestCase):
             ("", "/dir/%2e%2e/a+b#c", "/dir/%2e%2e/a+b#c", None, False),
             ("", "/dir/line\r\n.bin", "/dir/line\r\n.bin", None, True),
         ]
-        for idx, (pfx, raw, norm, data_val, use_ba) in enumerate(cases):
-            payload = b"" if idx == 1 else rng.randbytes(rng.choice([5, 257, 4096]))
-            self.server.reset(lambda _r, d=data_val: _json(200, "success", d))
-            Uploader(f"{self.server.url}{pfx}", "secret-tok").put_bytes(raw, bytearray(payload) if use_ba else payload)
-            self.assertEqual(len(self.server.requests), 1, f"seed={self.seed} idx={idx}")
-            r = self.server.requests[0]
-            self.assertEqual((r["method"], r["target"], r["body"]), ("PUT", f"{pfx}/api/fs/put", payload))
-            self.assertEqual(urllib.parse.unquote(r["headers"]["file-path"]), norm)
-            for k, v in (("authorization", "secret-tok"), ("content-type", "application/octet-stream"), ("as-task", "false"), ("overwrite", "false")):
-                self.assertEqual(r["headers"][k], v)
+        for i, (pfx, raw, norm, dv, ba) in enumerate(cases):
+            data = b"" if i == 1 else rng.randbytes(rng.choice((5, 257, 4096)))
+            self.srv.reset(lambda _r, d=dv: _json(200, "success", d))
+            Uploader(f"{self.srv.url}{pfx}", "s-tok").put_bytes(raw, bytearray(data) if ba else data)
+            self.assertEqual(len(self.srv.reqs), 1)
+            r = self.srv.reqs[0]
+            self.assertEqual((r["method"], r["target"], r["body"]), ("PUT", f"{pfx}/api/fs/put", data))
+            self.assertEqual(up.unquote(r["headers"]["file-path"]), norm)
+            exp = {"authorization": "s-tok", "content-type": "application/octet-stream", "as-task": "false", "overwrite": "false"}
+            self.assertEqual({k: r["headers"][k] for k in exp}, exp)
 
-    # I-41, BUG-32
-    def test_exception_partition_and_secret_freedom(self):
-        tok, leak = "CANARY_TOK_999", "CANARY_BODY_888"
+    def test_exception_partition(self):  # I-41, BUG-32
+        tok, leak = "CANARY_TOK", "CANARY_BODY"
         uncertain = [
             ("drop", lambda _r: None),
-            ("trunc200", lambda _r: b'HTTP/1.1 200 OK\r\nContent-Length: 99\r\nConnection: close\r\n\r\n{"code":200'),
+            ("trunc", lambda _r: b'HTTP/1.1 200 OK\r\nContent-Length: 99\r\nConnection: close\r\n\r\n{"code":200'),
             ("bad_json", lambda _r: _http(200, f'{{"code":200,{leak}')),
-            ("html200", lambda _r: _http(200, f"<html>{leak}</html>", "text/html")),
-            ("empty200", lambda _r: _http(200, b"", "text/plain")),
-            ("http408", lambda _r: _http(408, leak, "text/plain")), ("http429", lambda _r: _http(429, leak, "text/plain")),
-            ("http502", lambda _r: _http(502, leak, "text/plain")), ("http503", lambda _r: _http(503, leak, "text/plain")),
-            ("api408", lambda _r: _json(408, leak)), ("api429", lambda _r: _json(429, leak)),
-            ("api500", lambda _r: _json(500, leak)), ("api_nf", lambda _r: _json(500, f"object not found {leak}")),
+            ("html", lambda _r: _http(200, f"<html>{leak}</html>", "text/html")),
+            ("empty", lambda _r: _http(200, b"", "text/plain")),
+            ("nf", lambda _r: _json(500, f"object not found {leak}")),
+            *[(f"h{s}", lambda _r, s=s: _http(s, leak, "text/plain")) for s in (408, 429, 500, 502, 503, 504, 599)],
+            *[(f"a{c}", lambda _r, c=c: _json(c, leak)) for c in (408, 429, 500, 502)],
         ]
         for name, fn in uncertain:
             with self.subTest(case=name):
-                self.server.reset(fn)
-                with self.assertRaises(TimeoutError) as ctx:
-                    Uploader(self.server.url, tok).put_bytes("/d/f.bin", b"\x00\xff")
-                self.assertTrue(isinstance(ctx.exception, OSError) and str(ctx.exception) == "openlist_put_unconfirmed")
-                self.assertEqual(len(self.server.requests), 1)
+                self.srv.reset(fn)
+                with self.assertRaises(TimeoutError) as cx: Uploader(self.srv.url, tok).put_bytes("/d/f", b"\x00\xff")
+                self.assertTrue(isinstance(cx.exception, OSError) and str(cx.exception) == "openlist_put_unconfirmed")
+                self.assertEqual(len(self.srv.reqs), 1)
         definitive = [
-            ("http302", lambda _r: _http(302, leak, "text/plain", {"Location": "/other"}), "openlist_http_failed"),
-            ("http400", lambda _r: _http(400, leak, "text/plain"), "openlist_http_failed"),
-            ("http403", lambda _r: _http(403, leak, "text/plain"), "openlist_http_failed"),
-            ("api400", lambda _r: _json(400, leak), "openlist_api_400"),
-            ("api401", lambda _r: _json(401, leak), "openlist_api_401"),
-            ("api403", lambda _r: _json(403, leak), "openlist_api_403"),
+            ("h302", lambda _r: _http(302, leak, "text/plain", {"Location": "/o"}), "openlist_http_failed"),
+            *[(f"h{s}", lambda _r, s=s: _http(s, leak, "text/plain"), "openlist_http_failed") for s in (400, 403)],
+            *[(f"a{c}", lambda _r, c=c: _json(c, leak), f"openlist_api_{c}") for c in (400, 401, 403, 404)],
         ]
-        for name, fn, expected in definitive:
+        for name, fn, exp in definitive:
             with self.subTest(case=name):
-                self.server.reset(fn)
-                with self.assertRaises(RuntimeError) as ctx:
-                    Uploader(self.server.url, tok).put_bytes("/d/f.bin", b"data")
-                msg = str(ctx.exception)
-                self.assertTrue(not isinstance(ctx.exception, OSError) and msg == expected and tok not in msg and leak not in msg)
-                self.assertEqual(len(self.server.requests), 1)
-        self.server.reset(lambda _r: _http(429, "slow", "text/plain", {"Retry-After": "300"}))
-        u = Uploader(self.server.url, tok)
-        for p in ("/d/1.bin", "/d/2.bin"):
-            with self.assertRaises(TimeoutError) as ctx:
-                u.put_bytes(p, b"a")
-            self.assertEqual(str(ctx.exception), "openlist_put_unconfirmed")
-        self.assertEqual(len(self.server.requests), 1)
+                self.srv.reset(fn)
+                with self.assertRaises(RuntimeError) as cx: Uploader(self.srv.url, tok).put_bytes("/d/f", b"d")
+                m = str(cx.exception)
+                self.assertTrue(not isinstance(cx.exception, OSError) and m == exp and tok not in m and leak not in m)
+                self.assertEqual(len(self.srv.reqs), 1)
+        self.srv.reset(lambda _r: _http(429, "slow", "text/plain", {"Retry-After": "300"}))
+        u = Uploader(self.srv.url, tok)
+        for p in ("/d/1", "/d/2"):
+            with self.assertRaises(TimeoutError) as cx: u.put_bytes(p, b"a")
+            self.assertEqual(str(cx.exception), "openlist_put_unconfirmed")
+        self.assertEqual(len(self.srv.reqs), 1)
 
-    # I-42
-    def test_gil_release_and_shared_thread_pacing(self):
-        seen, release, errors = threading.Event(), threading.Event(), []
-        self.server.reset(lambda _r: (seen.set(), release.wait(5.0), _json(200))[2])
-        u = Uploader(self.server.url, "tok")
-        w = threading.Thread(target=lambda: u.put_bytes("/d/slow.bin", b"abc"))
-        w.start()
-        self.assertTrue(seen.wait(5.0), "GIL not released")
-        release.set()
-        w.join(5.0)
-        self.assertFalse(w.is_alive())
-
-        self.server.reset(lambda _r: _json(200))
-        shared, barrier = Uploader(self.server.url, "tok"), threading.Barrier(2)
+    def test_gil_and_shared_pacing(self):  # I-42
+        seen, rel, errs = threading.Event(), threading.Event(), []
+        self.srv.reset(lambda _r: (seen.set(), rel.wait(5.0), _json(200))[2])
+        u = Uploader(self.srv.url, "tok")
+        w = threading.Thread(target=lambda: u.put_bytes("/d/s", b"abc")); w.start()
+        self.assertTrue(seen.wait(5.0)); rel.set(); w.join(5.0); self.assertFalse(w.is_alive())
+        self.srv.reset(lambda _r: _json(200))
+        sh, bar = Uploader(self.srv.url, "tok"), threading.Barrier(2)
         def run(i):
-            try:
-                barrier.wait(5.0)
-                shared.put_bytes(f"/d/{i}.bin", bytes([i, i + 1]))
-            except BaseException as exc:
-                errors.append(exc)
+            try: bar.wait(5.0); sh.put_bytes(f"/d/{i}", bytes([i, i + 1]))
+            except BaseException as exc: errs.append(exc)
         ts = [threading.Thread(target=run, args=(i,)) for i in range(2)]
         t0 = time.monotonic()
         for t in ts: t.start()
         for t in ts: t.join(10.0); self.assertFalse(t.is_alive())
-        elapsed = time.monotonic() - t0
-        self.assertEqual(errors, [])
-        self.assertEqual({urllib.parse.unquote(r["headers"]["file-path"]): r["body"] for r in self.server.requests},
-                         {"/d/0.bin": b"\x00\x01", "/d/1.bin": b"\x01\x02"})
-        self.assertGreaterEqual(elapsed, 0.85, f"elapsed={elapsed:.3f}s")
+        self.assertEqual(errs, [])
+        self.assertEqual({up.unquote(r["headers"]["file-path"]): r["body"] for r in self.srv.reqs}, {"/d/0": b"\x00\x01", "/d/1": b"\x01\x02"})
+        self.assertGreaterEqual(time.monotonic() - t0, 0.85)
 
+    def test_fork_safety_inv42(self):  # INV-42
+        if not hasattr(os, "fork"): self.skipTest("no os.fork")
+        self.srv.reset(lambda _r: _json(200))
+        u = Uploader(self.srv.url, "tok"); u.put_bytes("/d/p", b"p"); del u
+        pid = os.fork()
+        if pid == 0:
+            signal.alarm(3)
+            try: Uploader(self.srv.url, "tok").put_bytes("/d/c", b"c"); os._exit(0)
+            except BaseException: os._exit(2)
+        self.assertEqual(os.waitpid(pid, 0)[1], 0)
 
 if __name__ == "__main__":
     unittest.main()

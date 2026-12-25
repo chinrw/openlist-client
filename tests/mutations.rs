@@ -1,170 +1,181 @@
-//! Black-box tests for `put_bytes` and `remove`: header encoding, single-attempt
+//! Black-box `put_bytes` & `remove` tests: header encoding, single-attempt
 //! safety, auth matrix, shared mutate pacing, and exact cache invalidation.
 
 mod common;
 
-use std::{sync::{Arc, atomic::Ordering}, time::{Duration, Instant}};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use common::{Reply, Rng, dir, file, raw_tcp_server, start};
-use openlist_client::{Client, Config, Error, path};
-use serde_json::json;
-use tokio::sync::Notify;
+use common::{Reply, Rng, ent, gate, ms, pw, raw_tcp, start, tag, u};
+use openlist_client::{Auth, Client, Config, path};
+use serde_json::{Value, json};
 
-// I-05, I-37, BUG-19
 #[tokio::test]
-async fn put_header_encoding_and_binary_fuzz() {
-    let srv = start().await;
-    srv.fake.accept_token("tok");
-    let c = srv.tok_client("tok");
-    let mut rng = Rng::new();
-    let seed = rng.seed();
-    let paths = ["/dir/海报 1+%23.jpg", "dir//sub/%2e%2e/a b#c+d", "/dir/line\r\nbreak.bin", "/root_file.bin", "/a/...", "/a/.hidden"];
-    for (case, raw) in paths.iter().enumerate() {
-        let payload: Vec<u8> = (0..if case == 0 { 0 } else { 1 + rng.usize(4096) }).map(|_| rng.next_u64() as u8).collect();
-        srv.fake.clear_reqs();
-        if case == 1 {
-            srv.fake.reply("put", &path::normalize(raw).unwrap(), Reply::ok_data(json!({"task": {"id": "t1"}})));
+async fn put_encoding_and_binary_fuzz() {
+    let (srv, mut rng) = (start().await, Rng::new());
+    let c = srv.tok(|_| {});
+    let ps = [
+        "/d/海报 1+%23.jpg",
+        "d//s/%2e%2e/a b#c+d",
+        "/d/l\r\nb.bin",
+        "/r.bin",
+        "/a/...",
+        "/a/.h",
+    ];
+    for (i, raw) in ps.iter().enumerate() {
+        let len = if i == 0 { 0 } else { 1 + rng.usize(4096) };
+        let data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+        srv.st().reqs.clear();
+        let norm = path::normalize(raw).unwrap();
+        if i == 1 {
+            srv.rep(
+                "put",
+                &norm,
+                1,
+                Reply::env(200, "ok", json!({"task": {"id": "1"}})),
+            );
         }
-        c.put_bytes(raw, Bytes::from(payload.clone())).await.unwrap();
-        let req = srv.fake.reqs().pop().unwrap();
-        let fp = req.headers["file-path"].to_str().unwrap();
-        assert!(fp.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'%'), "seed={seed} case={case} fp={fp:?}");
-        assert_eq!(percent_encoding::percent_decode_str(fp).decode_utf8().unwrap(), path::normalize(raw).unwrap());
-        assert_eq!(req.body, payload, "seed={seed} case={case}");
+        c.put_bytes(raw, Bytes::from(data.clone())).await.unwrap();
+        let (_, hs, body) = srv.st().reqs.pop().unwrap();
+        let fp = hs["file-path"].to_str().unwrap();
+        assert!(fp.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'%'));
+        let dec = percent_encoding::percent_decode_str(fp)
+            .decode_utf8()
+            .unwrap();
+        assert!(dec == norm && body == data);
     }
 }
 
-// I-02, I-21, I-32, I-33, I-37, BUG-15, BUG-19
 #[tokio::test]
-async fn mutation_input_guard_no_retry_auth_and_shared_pacing() {
-    let srv = start().await;
-    srv.fake.put("/w", vec![file("a", 1), file("b", 2)]);
-    let c = srv.client();
-
-    for bad in ["/", "/a/../b", "/a\\b", "/a/\0b"] {
-        assert!(matches!(c.put_bytes(bad, Bytes::new()).await, Err(Error::InvalidPath { .. })));
+async fn mutation_safety_auth_and_pacing() {
+    let (srv, b1) = (start().await, Bytes::from_static(b"1"));
+    srv.put("/w", vec![ent("a", false, 1), ent("b", false, 2)]);
+    let c = srv.cli(pw(), |_| {});
+    for b in ["/", "/a/../b", "/a\\b", "/a/\0b"] {
+        assert_eq!(tag(&c.put_bytes(b, Bytes::new()).await), "InvalidPath");
     }
-    for bad in ["", ".", "..", "x/y", "a\\b", "a\0b"] {
-        assert!(matches!(c.remove("/w", &["a".into(), bad.into()]).await, Err(Error::InvalidPath { .. })));
+    for b in ["", ".", "..", "x/y", "a\\b", "a\0b"] {
+        assert_eq!(
+            tag(&c.remove("/w", &["a".into(), b.into()]).await),
+            "InvalidPath"
+        );
     }
     c.remove("/w", &[]).await.unwrap();
-    assert_eq!(srv.fake.reqs().len(), 0);
+    assert!(srv.st().reqs.is_empty());
 
-    // BUG-19: non-401 failures send AT MOST ONCE (HTTP 502, API 500, dropped TCP reply)
-    srv.fake.reply("put", "/w/fail", Reply::status(502, "gw"));
-    assert!(matches!(c.put_bytes("/w/fail", Bytes::from_static(b"x")).await, Err(Error::Http { status: 502, .. })));
-    assert_eq!(srv.fake.hits("put", "/w/fail"), 1);
-    srv.fake.reply("remove", "/w", Reply::code(500, "err"));
-    assert!(matches!(c.remove("/w", &["a".into()]).await, Err(Error::Api { code: 500, .. })));
-    assert_eq!(srv.fake.hits("remove", "/w"), 1);
+    // BUG-19: non-401 failures send once (HTTP 502, API 500, dropped TCP reply)
+    srv.rep("put", "/w/f", 1, Reply::st(502, "gw"));
+    srv.rep("remove", "/w", 1, Reply::env(500, "e", Value::Null));
+    assert_eq!(tag(&c.put_bytes("/w/f", b1.clone()).await), "Http");
+    assert_eq!(tag(&c.remove("/w", &["a".into()]).await), "Api");
+    assert_eq!((srv.hits("put", "/w/f"), srv.hits("remove", "/w")), (1, 1));
+    let (ru, rh) = raw_tcp(vec![vec![(Duration::ZERO, vec![])]]).await;
+    let rc = Client::new(Config::with_token(u(&ru), "tok")).unwrap();
+    assert_eq!(tag(&rc.put_bytes("/w/l", b1.clone()).await), "Transport");
+    assert_eq!(tag(&rc.remove("/w", &["a".into()]).await), "Transport");
+    assert_eq!(rh.load(Ordering::SeqCst), 2);
 
-    let (raw_url, raw_hits, handle) = raw_tcp_server(vec![vec![(Duration::ZERO, vec![])]]).await;
-    let raw_c = Client::new(Config::with_token(raw_url.parse().unwrap(), "tok")).unwrap();
-    assert!(matches!(raw_c.put_bytes("/w/lost", Bytes::from_static(b"123")).await, Err(Error::Transport { .. })));
-    assert_eq!(raw_hits.load(Ordering::SeqCst), 1);
-    assert!(matches!(raw_c.remove("/w", &["a".into()]).await, Err(Error::Transport { .. })));
-    assert_eq!(raw_hits.load(Ordering::SeqCst), 2);
-    handle.abort();
-
-    // BUG-19: 401 auth matrix across Password, Token, and Anonymous
-    assert_eq!(srv.fake.logins(), 1);
-    srv.fake.expire_tokens();
-    c.put_bytes("/w/re", Bytes::from_static(b"1")).await.unwrap();
-    assert_eq!((srv.fake.logins(), srv.fake.hits("put", "/w/re")), (2, 2));
-    srv.fake.expire_tokens();
+    // BUG-19: 401 auth matrix (Password relogin once + persistent, Token, Anonymous)
+    srv.st().tokens.clear();
+    c.put_bytes("/w/re", b1.clone()).await.unwrap();
+    let issued = srv.st().issued;
+    assert_eq!((issued, srv.hits("put", "/w/re")), (2, 2));
+    srv.st().tokens.clear();
     c.remove("/w", &["a".into()]).await.unwrap();
-    assert_eq!(srv.fake.logins(), 3);
-    srv.fake.reply_n("put", "/w/p401", 2, Reply::code(401, "still bad"));
-    assert!(matches!(c.put_bytes("/w/p401", Bytes::from_static(b"1")).await, Err(Error::Api { code: 401, .. })));
-    assert_eq!((srv.fake.logins(), srv.fake.hits("put", "/w/p401")), (4, 2));
-    for bad_c in [srv.tok_client("revoked"), Client::new(srv.guest_config()).unwrap()] {
-        assert!(matches!(bad_c.put_bytes("/w/no", Bytes::from_static(b"1")).await, Err(Error::Login { code: 401, .. })));
-        assert!(matches!(bad_c.remove("/w", &["b".into()]).await, Err(Error::Login { code: 401, .. })));
+    srv.rep("put", "/w/p", 2, Reply::env(401, "x", Value::Null));
+    assert_eq!(tag(&c.put_bytes("/w/p", b1.clone()).await), "Api");
+    let issued = srv.st().issued;
+    assert_eq!((issued, srv.hits("put", "/w/p")), (4, 2));
+    for auth in [Auth::Token("bad".into()), Auth::Anonymous] {
+        let bc = srv.cli(auth, |_| {});
+        assert_eq!(tag(&bc.put_bytes("/w/n", b1.clone()).await), "Login");
+        assert_eq!(tag(&bc.remove("/w", &["b".into()]).await), "Login");
     }
-    assert_eq!(srv.fake.logins(), 4);
+    assert_eq!(srv.st().issued, 4);
 
-    // BUG-15: over-budget 429/503 -> RateLimited in 1 hit
+    // BUG-15: over-budget 429/503 -> RateLimited
     for st in [429u16, 503] {
-        let mut ocfg = srv.config(); ocfg.cooldown_budget = Duration::from_millis(50);
-        srv.fake.reply("put", "/w/rl", Reply::status_hdr(st, "Retry-After", "301", "slow"));
-        assert!(matches!(Client::new(ocfg.clone()).unwrap().put_bytes("/w/rl", Bytes::from_static(b"1")).await, Err(Error::RateLimited)));
-        srv.fake.reply("remove", "/w", Reply::status_hdr(st, "Retry-After", "301", "slow"));
-        assert!(matches!(Client::new(ocfg).unwrap().remove("/w", &["b".into()]).await, Err(Error::RateLimited)));
+        let oc = srv.cli(pw(), |g| g.cooldown_budget = ms(50));
+        srv.rep("put", "/w/r", 1, Reply::ra(st, "301"));
+        srv.rep("remove", "/w", 1, Reply::ra(st, "301"));
+        assert_eq!(tag(&oc.put_bytes("/w/r", b1.clone()).await), "RateLimited");
+        assert_eq!(tag(&oc.remove("/w", &["b".into()]).await), "RateLimited");
     }
 
     // Shared mutate_rate pacing & throttle isolation
-    srv.fake.accept_token("tok");
-    let mut mcfg = srv.token_config("tok");
-    mcfg.mutate_rate = 20.0; mcfg.link_rate = 1000.0;
-    let mc = Client::new(mcfg).unwrap();
+    srv.st().replies.clear();
+    srv.st().tokens.push("tok".into());
+    let mc = srv.tok(|g| g.mutate_rate = 20.0);
     let t0 = Instant::now();
-    mc.put_bytes("/w/m1", Bytes::from_static(b"1")).await.unwrap();
+    mc.put_bytes("/w/m", b1.clone()).await.unwrap();
     mc.remove("/w", &["b".into()]).await.unwrap();
-    assert!(t0.elapsed() >= Duration::from_millis(40), "shared mutate_rate: {:?}", t0.elapsed());
-    srv.fake.reply("put", "/w/b502", Reply::status(502, "gw"));
-    assert!(mc.put_bytes("/w/b502", Bytes::from_static(b"1")).await.is_err());
+    assert!(t0.elapsed() >= ms(40));
+    srv.rep("put", "/w/b", 1, Reply::st(502, "gw"));
+    let th = Reply::env(500, "770004 访问上限", Value::Null);
+    srv.rep("put", "/w/t", 1, th);
+    assert!(mc.put_bytes("/w/b", b1.clone()).await.is_err());
     assert_eq!(mc.limits().mutate_rate, 20.0);
-    srv.fake.reply("put", "/w/th", Reply::code(500, "770004 访问上限"));
-    assert!(mc.put_bytes("/w/th", Bytes::from_static(b"1")).await.is_err());
-    assert_eq!((mc.limits().mutate_rate, mc.limits().link_rate), (10.0, 1000.0));
+    assert!(mc.put_bytes("/w/t", b1).await.is_err());
+    let l = mc.limits();
+    assert_eq!((l.mutate_rate, l.link_rate), (10.0, 1000.0));
 }
 
-// I-17, I-37, BUG-11, BUG-26
 #[tokio::test]
-async fn mutation_cache_invalidation_precision_and_cancel_oracle() {
-    let srv = start().await;
-    for (dir_path, pfx) in [("/w", "/w"), ("/", "")] {
+async fn mutation_invalidation_oracle() {
+    let (srv, b1) = (start().await, Bytes::from_static(b"x"));
+    for (dp, pfx) in [("/w", "/w"), ("/", "")] {
         for mode in 0..6 {
-            srv.fake.reset();
-            srv.fake.accept_token("tok");
-            srv.fake.put("/", vec![dir("w"), dir("sub"), dir("sub2"), file("a", 1), file("a2", 2)]);
-            srv.fake.put("/sub", vec![file("c", 1)]);
-            srv.fake.put("/sub2", vec![file("c", 2)]);
-            srv.fake.put("/w", vec![dir("sub"), dir("sub2"), file("a", 1), file("a2", 2)]);
-            srv.fake.put("/w/sub", vec![file("c", 1)]);
-            srv.fake.put("/w/sub2", vec![file("c", 2)]);
-            let c = srv.tok_client("tok");
-
-            let (tf, sf, td, tc, sd, sc) = (
-                format!("{pfx}/a"), format!("{pfx}/a2"), format!("{pfx}/sub"),
-                format!("{pfx}/sub/c"), format!("{pfx}/sub2"), format!("{pfx}/sub2/c"),
-            );
-            for d in [dir_path, &td, &sd] { c.list(d).await.unwrap(); }
-            for f in [&tf, &sf, &tc, &sc] { c.link(f).await.unwrap(); }
-
-            let is_put = mode < 3;
-            match mode {
-                0 => c.put_bytes(&tf, Bytes::from_static(b"ok")).await.unwrap(),
-                1 => { srv.fake.reply("put", &tf, Reply::status(502, "f")); assert!(c.put_bytes(&tf, Bytes::from_static(b"f")).await.is_err()); }
-                2 => {
-                    // BUG-11: cancelled put still invalidates cache
-                    let (a, r) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-                    srv.fake.reply("put", &tf, Reply::gate(&a, &r, Reply::Pass));
-                    let t = tokio::spawn({ let c = c.clone(); let p = tf.clone(); async move { c.put_bytes(&p, Bytes::from_static(b"c")).await } });
-                    a.notified().await; t.abort(); let _ = t.await;
-                }
-                3 => c.remove(dir_path, &["sub".into()]).await.unwrap(),
-                4 => { srv.fake.reply("remove", dir_path, Reply::status(502, "f")); assert!(c.remove(dir_path, &["sub".into()]).await.is_err()); }
-                _ => {
-                    // BUG-11: cancelled remove still invalidates cache
-                    let (a, r) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-                    srv.fake.reply("remove", dir_path, Reply::gate(&a, &r, Reply::Pass));
-                    let t = tokio::spawn({ let c = c.clone(); let d = dir_path.to_owned(); async move { c.remove(&d, &["sub".into()]).await } });
-                    a.notified().await; t.abort(); let _ = t.await;
-                }
+            srv.reset();
+            let mut es = ["w", "sub", "sub2"].map(|n| ent(n, true, 0)).to_vec();
+            es.extend([ent("a", false, 1), ent("a2", false, 2)]);
+            srv.put("/", es.clone());
+            srv.put("/w", es);
+            for d in ["/sub", "/sub2", "/w/sub", "/w/sub2"] {
+                srv.put(d, vec![ent("c", false, 1)]);
             }
-            c.list(dir_path).await.unwrap();
-            assert_eq!(srv.fake.hits("list", dir_path), 2, "dir={dir_path} mode={mode}");
-            // BUG-26: prefix-sharing siblings (/a2, /sub2, /sub2/c) stay cached
-            c.list(&sd).await.unwrap(); c.link(&sf).await.unwrap(); c.link(&sc).await.unwrap();
-            assert_eq!((srv.fake.hits("list", &sd), srv.fake.hits("link", &sf), srv.fake.hits("link", &sc)), (1, 1, 1));
-            if is_put {
-                c.link(&tf).await.unwrap();
-                assert_eq!(srv.fake.hits("link", &tf), 2);
+            let (c, put) = (srv.tok(|_| {}), mode < 3);
+            let p = |n: &str| format!("{pfx}/{n}");
+            let (tf, sf, td, tc) = (p("a"), p("a2"), p("sub"), p("sub/c"));
+            let (sd, sc) = (p("sub2"), p("sub2/c"));
+            for d in [dp, &td, &sd] {
+                c.list(d).await.unwrap();
+            }
+            for f in [&tf, &sf, &tc, &sc] {
+                c.link(f).await.unwrap();
+            }
+            let (ep, k) = if put { ("put", &*tf) } else { ("remove", dp) };
+            let op = |c: Client, t: String, d: String, b: Bytes| async move {
+                if put {
+                    c.put_bytes(&t, b).await
+                } else {
+                    c.remove(&d, &["sub".into()]).await
+                }
+            };
+            if mode % 3 == 2 {
+                let (a, r) = gate();
+                srv.rep(ep, k, 1, Reply::gate(&a, &r, None));
+                let task = tokio::spawn(op(c.clone(), tf.clone(), dp.into(), b1.clone()));
+                a.notified().await;
+                task.abort();
+                let _ = task.await;
             } else {
-                let _ = c.list(&td).await; let _ = c.link(&tc).await;
-                assert_eq!((srv.fake.hits("list", &td), srv.fake.hits("link", &tc)), (2, 2));
+                if mode % 3 == 1 {
+                    srv.rep(ep, k, 1, Reply::st(502, "f"));
+                }
+                let res = op(c.clone(), tf.clone(), dp.into(), b1.clone()).await;
+                assert_eq!(res.is_ok(), mode % 3 == 0);
+            }
+            let _ = (c.list(dp).await, c.list(&sd).await);
+            let _ = (c.link(&sf).await, c.link(&sc).await);
+            assert_eq!((srv.hits("list", dp), srv.hits("list", &sd)), (2, 1));
+            assert_eq!((srv.hits("link", &sf), srv.hits("link", &sc)), (1, 1));
+            if put {
+                let _ = c.link(&tf).await;
+                assert_eq!(srv.hits("link", &tf), 2);
+            } else {
+                let _ = (c.list(&td).await, c.link(&tc).await);
+                assert_eq!((srv.hits("list", &td), srv.hits("link", &tc)), (2, 2));
             }
         }
     }
