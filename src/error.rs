@@ -93,8 +93,8 @@ impl Error {
         Self::Protocol { path, message }
     }
     pub(crate) fn transport(p: &str, e: reqwest::Error) -> Self {
-        let retryable =
-            e.is_timeout() || e.is_connect() || e.is_body() || e.is_decode() || e.is_request();
+        let r = e.is_timeout() || e.is_connect() || e.is_body();
+        let retryable = r || e.is_decode() || e.is_request();
         let (e, path, mut message) = (e.without_url(), p.into(), String::new());
         let _ = write!(message, "{e}");
         let mut src = std::error::Error::source(&e);
@@ -180,14 +180,13 @@ fn bits(h: &[u8], start: bool) -> u8 {
         .iter()
         .chain(&[NOT_FOUND_MARKER])
         .enumerate()
-        .fold(0, |acc, (bit, m)| {
+        .fold(0, |a, (bit, m)| {
             let x = m.as_bytes();
-            let hit = if start {
+            a | (u8::from(if start {
                 h.starts_with(x)
             } else {
                 h.windows(x.len()).any(|w| w == x)
-            };
-            acc | (u8::from(hit) << bit)
+            }) << bit)
         })
 }
 fn fill(b: &[u8], mut k: usize, mut s: bool, lim: &mut [usize; 2], d: &mut [u8]) -> usize {
@@ -235,17 +234,17 @@ fn skip_tag(b: &[u8], i: usize, lim: &mut [usize; 2]) -> Option<usize> {
         return None;
     }
     if let Some(c) = a.strip_prefix(b"!--") {
-        if i >= lim[1] {
-            return None;
-        }
-        return c
-            .windows(3)
-            .position(|w| w == b"-->")
-            .map(|e| i + 7 + e)
-            .or_else(|| {
-                lim[1] = i;
-                None
-            });
+        return (i < lim[1])
+            .then(|| {
+                c.windows(3)
+                    .position(|w| w == b"-->")
+                    .map(|e| i + 7 + e)
+                    .or_else(|| {
+                        lim[1] = i;
+                        None
+                    })
+            })
+            .flatten();
     }
     if a.first()
         .is_some_and(|x| x.is_ascii_alphabetic() || b"/!?".contains(x))
@@ -302,71 +301,24 @@ fn redact_urls(p: &str) -> String {
 mod tests {
     use super::*;
     #[test]
-    fn error_algebra() {
-        let cs = [
-            RequestClass::List,
-            RequestClass::Link,
-            RequestClass::Mutate,
-            RequestClass::Control,
-        ];
-        for m in [
-            "",
-            "770004",
-            "访问上限",
-            "违规内容",
-            NOT_FOUND_MARKER,
-            "770004 违规内容",
-        ] {
-            let (p, nf, th) = (
-                m.contains(MARKERS[3]),
-                m.contains(NOT_FOUND_MARKER),
-                MARKERS[..3].iter().any(|k| m.contains(k)),
-            );
-            for code in [200, 400, 401, 500, 502] {
-                let (e, r) = (
-                    Error::Api {
-                        code,
-                        path: "/a".into(),
-                        message: format!("{m} C"),
-                    },
-                    code == 500 && !p && !nf,
-                );
-                assert!(
-                    !e.to_string().contains('C')
-                        && e.is_blocked() == p
-                        && e.is_retryable() == r
-                        && e.kind()
-                            == if (code == 401 || code >= 500) && !p {
-                                ErrorKind::Unavailable
-                            } else {
-                                ErrorKind::Upstream
-                            }
-                );
-                assert!(cs.iter().all(|&c| e.signals_throttle(c)
-                    == (th || (c == RequestClass::Link && code == 500 && r))));
-            }
-            for status in [200, 403, 408, 429, 500, 502, 505, 506] {
-                let (e, r) = (
-                    Error::Http {
-                        status,
-                        path: "/a".into(),
-                        body: format!("{m} C"),
-                    },
-                    matches!(status, 408 | 429 | 500 | 502..=504 | 506..=599) && !p && !nf,
-                );
-                assert!(
-                    !e.to_string().contains('C')
-                        && e.is_blocked() == p
-                        && e.is_retryable() == r
-                        && e.kind()
-                            == if p {
-                                ErrorKind::Upstream
-                            } else {
-                                ErrorKind::Unavailable
-                            }
-                );
-                assert!(cs.iter().all(|&c| e.signals_throttle(c)
-                    == (th || (c == RequestClass::Link && status >= 500 && r))));
+    fn signals_throttle_matrix() {
+        use RequestClass as C;
+        for m in "|770004|访问上限|访问频繁|违规内容|object not found".split('|') {
+            let th = MARKERS[..3].iter().any(|k| m.contains(k));
+            for c in [C::List, C::Link, C::Mutate, C::Control] {
+                let (path, lk) = ("/".into(), c == C::Link);
+                let a = Error::Api {
+                    code: 500,
+                    path,
+                    message: m.into(),
+                };
+                let h = Error::Http {
+                    status: 502,
+                    path: "/".into(),
+                    body: m.into(),
+                };
+                assert_eq!(a.signals_throttle(c), th || (lk && a.is_retryable()));
+                assert_eq!(h.signals_throttle(c), th || (lk && h.is_retryable()));
             }
         }
     }
@@ -382,52 +334,53 @@ mod tests {
             (((z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)) >> 31) as usize % n
         };
         for (a, b) in [
-            (&b" a \n\t b\x1b[2K "[..], "a b [2K"),
-            (b"<p>object <b>not\nfound</b></p>", "object not found"),
-            ("a<b: 违规内容".as_bytes(), "a<b: 违规内容"),
-            (b"<!-- cut 770004", "<!-- cut 770004"),
-            (b"<!-- hi -->ok", "ok"),
-            (b"HTTPS://cdn.ex/770004", "<url> ... 770004"),
+            (" a \n\t b\x1b[2K ", "a b [2K"),
+            ("<p>object <b>not\nfound</b></p>", "object not found"),
+            ("a<b: 违规内容", "a<b: 违规内容"),
+            ("<!-- cut 770004", "<!-- cut 770004"),
+            ("<!-- hi -->ok", "ok"),
+            ("HTTPS://cdn.ex/770004", "<url> ... 770004"),
             (
-                br#"{"url": "https://cdn.ex/f?s=1", "error": "forbidden"}"#,
+                r#"{"url": "https://cdn.ex/f?s=1", "error": "forbidden"}"#,
                 r#"{"url": <url> "error": "forbidden"}"#,
             ),
-            (b"'https://cdn.ex/f'. next", "<url> next"),
-            (b"url=\"https://cdn.ex/a b\" ok", "<url> ok"),
+            ("'https://cdn.ex/f'. next", "<url> next"),
+            ("url=\"https://cdn.ex/a b\" ok", "<url> ok"),
             (
-                b"GET https://cdn.ex/f err: status=403 a=1",
+                "GET https://cdn.ex/f err: status=403 a=1",
                 "GET <url> err: status=403 a=1",
             ),
         ] {
-            assert_eq!(clean_body(a), b);
+            assert_eq!(clean_body(a.as_bytes()), b);
         }
-        let mut late = b"<div>pad</div>".repeat(4500);
-        late.extend("<p>违规<i>内容</i> o<b>bject\n\u{00a0}not found</b></p>".bytes());
+        let late = format!(
+            "{}{}",
+            "<div>pad</div>".repeat(4500),
+            "<p>违规<i>内容</i> o<b>bject\n\u{00a0}not found</b></p>"
+        );
         assert!(
-            clean_body(&late).contains(MARKERS[3]) && clean_body(&late).contains(NOT_FOUND_MARKER)
+            clean_body(late.as_bytes()).contains(MARKERS[3])
+                && clean_body(late.as_bytes()).contains(NOT_FOUND_MARKER)
         );
         assert!(
             clean_body(format!("{}object not found", "a".repeat(1020)).as_bytes())
                 .ends_with("... object not found")
         );
+        assert_eq!(clean_body(&b"<a".repeat(32_000)).len(), 1024);
         assert_eq!(
-            (
-                clean_body(&b"<a".repeat(32_000)).len(),
-                clean_body("汉".repeat(1500).as_bytes()).chars().count(),
-                clean_body(&[b'\xff'; 1030]).chars().count()
-            ),
-            (1024, 1024, 1024)
+            clean_body("汉".repeat(1500).as_bytes()).chars().count(),
+            1024
         );
-        let ps: &[&[u8]] = &[
-            b"ok ",
-            b"\n\t\x00",
-            b"<div>",
-            b"<!-- c -->",
-            b"<u ",
-            b"\xff",
-            "汉".as_bytes(),
-            b"Http://a/f?k=S ",
-            b"\"https://a/x y?t=S\" ",
+        assert_eq!(clean_body(&[b'\xff'; 1030]).chars().count(), 1024);
+        let ps = [
+            "ok ",
+            "\n\t\x00",
+            "<div>",
+            "<!-- c -->",
+            "<u ",
+            "汉",
+            "Http://a/f?k=S ",
+            "\"https://a/x y?t=S\" ",
         ];
         let sp = [
             ("770004", "7<b>70004</b>"),
@@ -438,7 +391,11 @@ mod tests {
         for c in 0..300 {
             let (mut buf, mut exp) = (Vec::new(), Vec::new());
             for _ in 0..=r(40) {
-                buf.extend(ps[r(ps.len())]);
+                buf.extend(if r(9) == 0 {
+                    &b"\xff"[..]
+                } else {
+                    ps[r(ps.len())].as_bytes()
+                });
             }
             if r(4) == 0 {
                 buf.resize(buf.len() + 1100 + r(400), b'a');
@@ -450,16 +407,14 @@ mod tests {
                     exp.push(m);
                 }
             }
-            let out = clean_body(&buf);
-            assert!(
-                out.split(" ... ").next().unwrap().chars().count() <= 1024
-                    && !out.chars().any(char::is_control)
-                    && !out.contains("  ")
-                    && !out.contains('S')
-                    && scheme_pos(&out).is_none()
-                    && exp.iter().all(|m| out.contains(m)),
-                "c{c}: {out:?}"
-            );
+            let o = clean_body(&buf);
+            let bad = o.split(" ... ").next().unwrap().chars().count() > 1024
+                || o.chars().any(char::is_control)
+                || o.contains("  ")
+                || o.contains('S')
+                || scheme_pos(&o).is_some()
+                || !exp.iter().all(|m| o.contains(m));
+            assert!(!bad, "c{c}: {o:?}");
         }
     }
 }

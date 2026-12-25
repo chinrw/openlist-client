@@ -95,14 +95,17 @@ impl Listing {
         ListingDigest(h.finalize().into())
     }
 }
-fn nib(b: u8) -> u8 {
-    match b {
-        b'0'..=b'9' => b - b'0',
-        b'a'..=b'f' => b - 87,
-        b'A'..=b'F' => b - 55,
-        _ => 255,
+const HEX_LUT: [u8; 256] = {
+    let (mut t, mut i) = ([255; 256], 0u8);
+    while i < 16 {
+        t[(if i < 10 { b'0' + i } else { b'a' + i - 10 }) as usize] = i;
+        if i >= 10 {
+            t[(b'A' + i - 10) as usize] = i;
+        }
+        i += 1;
     }
-}
+    t
+};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ListingDigest([u8; 32]);
 impl ListingDigest {
@@ -119,7 +122,7 @@ impl ListingDigest {
         }
         let mut out = [0u8; 32];
         for (i, s) in out.iter_mut().enumerate() {
-            let (hi, lo) = (nib(b[2 * i]), nib(b[2 * i + 1]));
+            let (hi, lo) = (HEX_LUT[b[2 * i] as usize], HEX_LUT[b[2 * i + 1] as usize]);
             if (hi | lo) >= 16 {
                 return None;
             }
@@ -388,100 +391,70 @@ fn parse_time(s: &str) -> TimeRes {
 mod tests {
     use super::*;
     use serde_json::from_str as j;
-    fn rng(s: &mut u64, n: u64) -> u64 {
-        *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let z = (*s ^ (*s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        (((z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)) >> 31) % n
-    }
     #[test]
     fn rfc3339_fuzz() {
         let ep = SystemTime::UNIX_EPOCH;
+        assert!(
+            parse_time("").unwrap().is_none()
+                && parse_time("0001-01-01T00:00:00Z").unwrap().is_none()
+        );
+        assert_eq!(parse_time("1970-01-01T00:00:00Z"), Ok(Some(ep)));
         assert_eq!(
-            (
-                parse_time(""),
-                parse_time("0001-01-01T00:00:00Z"),
-                parse_time("1970-01-01T00:00:00Z"),
-                parse_time("1969-12-31T23:59:59.25Z")
-            ),
-            (
-                Ok(None),
-                Ok(None),
-                Ok(Some(ep)),
-                Ok(Some(ep - Duration::from_millis(750)))
-            )
+            parse_time("1969-12-31T23:59:59.25Z"),
+            Ok(Some(ep - Duration::from_millis(750)))
         );
         assert!(
             parse_time("2024-05-01 20:00:00.5+08:00").unwrap()
                 > parse_time("2024-05-01T12:00:00Z").unwrap()
-                && parse_time("0002-01-01T00:00:00Z").is_ok()
+        );
+        assert!(
+            parse_time("0002-01-01T00:00:00Z").is_ok()
                 && parse_time("2000-02-29t00:00:00z").unwrap().is_some()
         );
-        for bad in [
-            "bad",
-            "2023-02-29T00:00:00Z",
-            "1900-02-29T00:00:00Z",
-            "2024-05-01T12:00:00.Z",
-            "2024-05-01T24:00:00Z",
-            "2024-05-01T12:00:00+24:00",
-            "2024-05-01T12:00:00Z!",
-            "0001-02-29T00:00:00Z",
-        ] {
-            assert!(parse_time(bad).is_err());
-        }
+        for b in "bad|2023-02-29T00:00:00Z|1900-02-29T00:00:00Z|2024-05-01T12:00:00.Z|2024-05-01T24:00:00Z|2024-05-01T12:00:00+24:00|2024-05-01T12:00:00Z!|0001-02-29T00:00:00Z".split('|') { assert!(parse_time(b).is_err()); }
         let mut s = std::env::var("OPENLIST_TEST_SEED")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(0x5EED_0F11_5700_0001);
+            .unwrap_or(0x5EED_0F11_5700_0001u64);
+        let mut r = |n: u64| {
+            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let z = (s ^ (s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            (((z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)) >> 31) % n
+        };
         for c in 0..300 {
-            let (y, mo, d, h, m, sec) = (
-                rng(&mut s, 10_000),
-                rng(&mut s, 14),
-                rng(&mut s, 33),
-                rng(&mut s, 25),
-                rng(&mut s, 61),
-                rng(&mut s, 61),
-            );
-            let md = [
-                31,
-                28 + u64::from((y % 4 == 0 && y % 100 != 0) || y % 400 == 0),
-                31,
-                30,
-                31,
-                30,
-                31,
-                31,
-                30,
-                31,
-                30,
-                31,
-            ]
-            .get(mo.wrapping_sub(1) as usize)
-            .copied()
-            .unwrap_or(0);
+            let (y, mo, d, h, m, sec) = (r(10_000), r(14), r(33), r(25), r(61), r(61));
+            let lp = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+            let md = if mo == 2 {
+                28 + u64::from(lp)
+            } else if matches!(mo, 4 | 6 | 9 | 11) {
+                30
+            } else if (1..=12).contains(&mo) {
+                31
+            } else {
+                0
+            };
             let ok =
                 (1..=12).contains(&mo) && (1..=md).contains(&d) && h <= 23 && m <= 59 && sec <= 59;
-            let (sep, fl) = (
-                ['T', 't', ' '][rng(&mut s, 3) as usize],
-                rng(&mut s, 12) as usize,
-            );
+            let (sep, fl) = (b"Tt "[r(3) as usize] as char, r(12) as usize);
             let frac = if fl == 0 {
                 String::new()
             } else {
-                format!(".{:0>fl$}", rng(&mut s, 1_000_000_000))
+                format!(".{:0>fl$}", r(1_000_000_000))
             };
-            let off = match rng(&mut s, 4) {
+            let off = match r(4) {
                 0 => "Z".into(),
                 1 => "z".into(),
                 k => format!(
                     "{}{:02}:{:02}",
                     if k == 2 { '+' } else { '-' },
-                    rng(&mut s, 24),
-                    rng(&mut s, 60)
+                    r(24),
+                    r(60)
                 ),
             };
             let ts = format!("{y:04}-{mo:02}-{d:02}{sep}{h:02}:{m:02}:{sec:02}{frac}{off}");
+            let res = parse_time(&ts);
             assert!(
-                parse_time(&ts).is_ok() == ok && (!ok || y > 1 || parse_time(&ts) == Ok(None)),
+                res.is_ok() == ok && (!ok || y > 1 || res == Ok(None)),
                 "c{c}:{ts}"
             );
         }
@@ -522,23 +495,14 @@ mod tests {
             );
         }
         let (now, mut s) = (Instant::now(), 0x5EED_0F11_5700_0029u64);
-        for raw in [
-            r#"{"url":""}"#,
-            r#"{"url":"ftp://a/f"}"#,
-            r#"{"url":"file:///x"}"#,
-            r#"{"url":"bad"}"#,
-            r#"{"url":"https://a/f","header":{"bad name":["v"]}}"#,
-            r#"{"url":"https://a/f","header":{"X-A":["bad\nval"]}}"#,
-            r#"{"url":"https://a/f","header":null}"#,
-        ] {
-            assert_eq!(
-                j::<WireLink>(raw).unwrap().into_link("/f", now).is_ok(),
-                raw.contains("null")
-            );
-        }
+        let mut r = || {
+            s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            s
+        };
+        for raw in r#"{"url":""}|{"url":"ftp://a/f"}|{"url":"file:///x"}|{"url":"bad"}|{"url":"https://a/f","header":{"bad name":["v"]}}|{"url":"https://a/f","header":{"X-A":["bad\nval"]}}|{"url":"https://a/f","header":null}"#.split('|') { assert_eq!(j::<WireLink>(raw).unwrap().into_link("/f", now).is_ok(), raw.contains("null")); }
         for exp in [i64::MIN, -5, 0, 1, 90_000_000_000, i64::MAX]
             .into_iter()
-            .chain((0..32).map(|_| rng(&mut s, u64::MAX) as i64))
+            .chain((0..32).map(|_| r() as i64))
         {
             let l = j::<WireLink>(&format!(
                 r#"{{"url":"https://a/f","header":{{"X-M":["1","2"]}},"expiration":{exp}}}"#
