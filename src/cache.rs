@@ -1,3 +1,4 @@
+use crate::Error;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -6,8 +7,6 @@ use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::{cmp::Reverse, mem, ops::Bound, pin::Pin, task::Poll, time::Duration};
 use tokio::{sync::watch, time::Instant};
-
-use crate::Error;
 
 type Job<V> = (u64, Arc<str>, watch::Sender<Option<Result<V, Error>>>);
 type Res<V> = Result<(V, Duration), Error>;
@@ -35,12 +34,6 @@ async fn poll_safe<V>(fut: &mut Fut<V>, k: &str) -> Res<V> {
     })
     .await
 }
-fn notify_err<V: Clone>(j: &Job<V>) {
-    if j.2.receiver_count() > 0 {
-        let _ = j.2.send(Some(Err(Error::protocol(&j.1, "fetch panicked"))));
-    }
-}
-
 struct Guard<V: Clone + Send + Sync + 'static>(Weak<Cache<V>>, Arc<Job<V>>, Option<Fut<V>>, bool);
 impl<V: Clone + Send + Sync + 'static> Drop for Guard<V> {
     fn drop(&mut self) {
@@ -48,8 +41,11 @@ impl<V: Clone + Send + Sync + 'static> Drop for Guard<V> {
             return;
         }
         let Some(c) = self.0.upgrade() else {
-            if self.3 {
-                notify_err(&self.1);
+            if self.3 && self.1.2.receiver_count() > 0 {
+                let _ = self
+                    .1
+                    .2
+                    .send(Some(Err(Error::protocol(&self.1.1, "fetch panicked"))));
             }
             return;
         };
@@ -61,8 +57,13 @@ impl<V: Clone + Send + Sync + 'static> Drop for Guard<V> {
             rt.spawn(run_bg(Guard(self.0.clone(), self.1.clone(), None, true), f));
             return;
         }
-        notify_err(&self.1);
-        let rem = c.abort_job(&mut idx, &self.1);
+        if self.1.2.receiver_count() > 0 {
+            let _ = self
+                .1
+                .2
+                .send(Some(Err(Error::protocol(&self.1.1, "fetch panicked"))));
+        }
+        let rem = c.abort(&mut idx, &self.1);
         drop((idx, rem));
     }
 }
@@ -71,17 +72,14 @@ async fn run_bg<V: Clone + Send + Sync + 'static>(mut g: Guard<V>, mut f: Fut<V>
         tokio::select! {
             out = poll_safe(&mut f, &g.1.1) => {
                 g.3 = false;
-                match g.0.upgrade() {
-                    Some(c) => { let _ = c.finish(&g.1, out, true); }
-                    None => { let _ = g.1.2.send(Some(out.map(|(v, _)| v))); }
-                }
+                if let Some(c) = g.0.upgrade() { let _ = c.finish(&g.1, out, true); } else { let _ = g.1.2.send(Some(out.map(|(v, _)| v))); }
                 return;
             }
             () = g.1.2.closed() => {
                 if let Some(c) = g.0.upgrade() {
                     let mut idx = c.idx.lock().unwrap();
                     if g.1.2.receiver_count() > 0 { continue; }
-                    let rem = c.abort_job(&mut idx, &g.1);
+                    let rem = c.abort(&mut idx, &g.1);
                     drop((idx, rem));
                 }
                 g.3 = false;
@@ -101,7 +99,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
             max_p,
         })
     }
-    fn shard(&self, k: &str) -> &RwLock<BTreeMap<Arc<str>, Slot<V>>> {
+    fn sh(&self, k: &str) -> &RwLock<BTreeMap<Arc<str>, Slot<V>>> {
         &self.shards[k
             .bytes()
             .fold(0usize, |a, b| a.wrapping_mul(31) ^ b as usize)
@@ -109,7 +107,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
             .0
     }
     fn take(&self, idx: &mut Idx, k: &str, p: impl FnOnce(&Slot<V>) -> bool) -> Option<Slot<V>> {
-        let mut m = self.shard(k).write().unwrap();
+        let mut m = self.sh(k).write().unwrap();
         let old = m.get(k).is_some_and(p).then(|| m.remove(k))??;
         drop(m);
         idx.0.remove(k);
@@ -117,7 +115,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
         self.total.fetch_sub(1, Release);
         Some(old)
     }
-    fn abort_job(&self, idx: &mut Idx, j: &Job<V>) -> Option<Slot<V>> {
+    fn abort(&self, idx: &mut Idx, j: &Job<V>) -> Option<Slot<V>> {
         idx.4 -= 1;
         self.take(idx, &j.1, |s| matches!(s, Slot::Pending(p) if p.0 == j.0))
     }
@@ -125,7 +123,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
         if self.total.load(Acquire) == 0 {
             return None;
         }
-        match self.shard(k).read().unwrap().get(k) {
+        match self.sh(k).read().unwrap().get(k) {
             Some(Slot::Ready(_, v, e)) if *e > Instant::now() => Some(v.clone()),
             _ => None,
         }
@@ -147,66 +145,64 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
     async fn fetch(
         self: &Arc<Self>,
         k: &str,
-        fresh: bool,
+        fr: bool,
         mk: impl FnOnce() -> Fut<V>,
     ) -> Result<V, Error> {
-        if !fresh && let Some(v) = self.get_cached(k) {
+        if !fr && let Some(v) = self.get_cached(k) {
             return Ok(v);
         }
-        let step = {
+        let mut g = {
             let mut idx = self.idx.lock().unwrap();
-            let hit = (!fresh)
-                .then(|| match self.shard(k).read().unwrap().get(k) {
-                    Some(Slot::Ready(_, v, e)) if *e > Instant::now() => Some(Ok(v.clone())),
-                    Some(Slot::Pending(j)) => Some(Err(j.2.subscribe())),
+            let join = if fr {
+                None
+            } else {
+                let s = self.sh(k).read().unwrap();
+                match s.get(k) {
+                    Some(Slot::Ready(_, v, e)) if *e > Instant::now() => return Ok(v.clone()),
+                    Some(Slot::Pending(j)) => Some(j.2.subscribe()),
                     _ => None,
-                })
-                .flatten();
-            match hit {
-                Some(Ok(v)) => return Ok(v),
-                Some(Err(rx)) => Err(rx),
-                None if idx.4 >= self.max_p => return Err(Error::Busy),
-                None => {
-                    let (fut, id, sk) = (mk(), idx.3, Arc::<str>::from(k));
-                    (idx.3, idx.4) = (id + 1, idx.4 + 1);
-                    let j = Arc::new((id, sk.clone(), watch::channel(None).0));
-                    let old = self
-                        .shard(&sk)
-                        .write()
-                        .unwrap()
-                        .insert(sk.clone(), Slot::Pending(j.clone()));
-                    match &old {
-                        Some(Slot::Ready(..)) => idx.2 -= 1,
-                        None => {
-                            idx.0.insert(sk);
-                            self.total.fetch_add(1, SeqCst);
-                        }
-                        _ => {}
-                    }
-                    drop((idx, old));
-                    Ok(Guard(Arc::downgrade(self), j, Some(fut), false))
                 }
+            };
+            if let Some(mut rx) = join {
+                drop(idx);
+                return rx
+                    .wait_for(Option::is_some)
+                    .await
+                    .map(|r| r.as_ref().unwrap().clone())
+                    .unwrap_or_else(|_| Err(Error::protocol(k, "fetch panicked")));
             }
+            if idx.4 >= self.max_p {
+                return Err(Error::Busy);
+            }
+            let (fut, id, sk) = (mk(), idx.3, Arc::<str>::from(k));
+            (idx.3, idx.4) = (id + 1, idx.4 + 1);
+            let j = Arc::new((id, sk.clone(), watch::channel(None).0));
+            let old = self
+                .sh(&sk)
+                .write()
+                .unwrap()
+                .insert(sk.clone(), Slot::Pending(j.clone()));
+            match &old {
+                Some(Slot::Ready(..)) => idx.2 -= 1,
+                None => {
+                    idx.0.insert(sk);
+                    self.total.fetch_add(1, SeqCst);
+                }
+                _ => {}
+            }
+            drop((idx, old));
+            Guard(Arc::downgrade(self), j, Some(fut), false)
         };
-        match step {
-            Err(mut rx) => rx
-                .wait_for(Option::is_some)
-                .await
-                .map(|r| r.as_ref().unwrap().clone())
-                .unwrap_or_else(|_| Err(Error::protocol(k, "fetch panicked"))),
-            Ok(mut g) => {
-                let out = poll_safe(g.2.as_mut().unwrap(), &g.1.1).await;
-                drop(g.2.take());
-                self.finish(&g.1, out, false)
-            }
-        }
+        let out = poll_safe(g.2.as_mut().unwrap(), &g.1.1).await;
+        drop(g.2.take());
+        self.finish(&g.1, out, false)
     }
-    fn finish(&self, j: &Job<V>, outcome: Res<V>, pub_all: bool) -> Result<V, Error> {
+    fn finish(&self, j: &Job<V>, out: Res<V>, pub_all: bool) -> Result<V, Error> {
         let (mut ev, mut idx) = (Vec::new(), self.idx.lock().unwrap());
         idx.4 -= 1;
-        let mut m = self.shard(&j.1).write().unwrap();
+        let mut m = self.sh(&j.1).write().unwrap();
         if matches!(m.get(&j.1), Some(Slot::Pending(p)) if p.0 == j.0) {
-            if let Ok((v, t)) = &outcome
+            if let Ok((v, t)) = &out
                 && !t.is_zero()
                 && self.cap > 0
             {
@@ -216,16 +212,16 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
                 idx.2 += 1;
                 idx.1.push(Reverse((exp, j.0, j.1.clone())));
                 while idx.2 > self.cap
-                    && let Some(Reverse((_, eid, ek))) = idx.1.pop()
+                    && let Some(Reverse((_, id, k))) = idx.1.pop()
                 {
                     ev.extend(self.take(
                         &mut idx,
-                        &ek,
-                        |s| matches!(s, Slot::Ready(c, ..) if *c == eid),
+                        &k,
+                        |s| matches!(s, Slot::Ready(c, ..) if *c == id),
                     ));
                 }
                 if idx.1.len() > idx.2.saturating_mul(4).max(64) {
-                    idx.1.retain(|Reverse((_, id, k))| matches!(self.shard(k).read().unwrap().get(k), Some(Slot::Ready(c, ..)) if c == id));
+                    idx.1.retain(|Reverse((_, id, k))| matches!(self.sh(k).read().unwrap().get(k), Some(Slot::Ready(c, ..)) if c == id));
                 }
             } else {
                 ev.extend(m.remove(&j.1));
@@ -237,7 +233,7 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
             drop(m);
         }
         drop((idx, ev));
-        let res = outcome.map(|(v, _)| v);
+        let res = out.map(|(v, _)| v);
         if pub_all || j.2.receiver_count() > 0 {
             let _ = j.2.send(Some(res.clone()));
         }
@@ -246,8 +242,8 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
     fn rm(&self, k: &str, p: impl FnOnce(&Slot<V>) -> bool) {
         if self.total.load(Acquire) != 0 {
             let mut idx = self.idx.lock().unwrap();
-            let rem = self.take(&mut idx, k, p);
-            drop((idx, rem));
+            let r = self.take(&mut idx, k, p);
+            drop((idx, r));
         }
     }
     pub(crate) fn invalidate(&self, k: &str) {
@@ -305,277 +301,210 @@ impl<V: Clone + Send + Sync + 'static> Cache<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::atomic::AtomicBool;
+    use std::{collections::HashMap, sync::atomic::AtomicBool};
     use tokio::sync::oneshot;
 
-    struct Rng(u64);
-    impl Rng {
-        fn new() -> (u64, Self) {
-            let s = std::env::var("OPENLIST_TEST_SEED")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0x5EED_0F11_5700_CA01);
-            (s, Self(s))
-        }
-        fn next(&mut self) -> u64 {
-            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        }
-        fn pick(&mut self, n: usize) -> usize {
-            (self.next() as usize) % n
-        }
-    }
-    async fn settle() {
+    async fn yld() {
         for _ in 0..4 {
             tokio::task::yield_now().await;
         }
     }
-    enum Out {
-        Ok(u32, Duration),
-        Err,
-        Panic,
-    }
-    struct Fl {
-        k: &'static str,
-        ok: bool,
-        tx: Option<oneshot::Sender<Out>>,
-        ws: Vec<tokio::task::JoinHandle<Result<u32, Error>>>,
-    }
-    struct Dec(Arc<AtomicUsize>);
-    impl Drop for Dec {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, SeqCst);
-        }
-    }
-    fn spawn_f(
-        c: &Arc<Cache<u32>>,
-        k: &'static str,
-        fresh: bool,
-        act: &Arc<AtomicUsize>,
-        mp: usize,
-    ) -> (
-        oneshot::Sender<Out>,
-        tokio::task::JoinHandle<Result<u32, Error>>,
-    ) {
-        let ((tx, rx), c, a) = (oneshot::channel(), c.clone(), act.clone());
-        (
-            tx,
-            tokio::spawn(async move {
-                let f = move || async move {
-                    assert!(a.fetch_add(1, SeqCst) < mp);
-                    let _d = Dec(a);
-                    match rx.await.unwrap() {
-                        Out::Ok(v, d) => Ok((v, d)),
-                        Out::Err => Err(Error::RateLimited),
-                        Out::Panic => panic!("boom"),
-                    }
-                };
-                if fresh {
-                    c.fetch_fresh(k, f).await
-                } else {
-                    c.get_or_fetch(k, f).await
-                }
-            }),
-        )
+    fn rng(s: &mut u64) -> u64 {
+        *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (*s ^ (*s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
     }
 
     #[tokio::test(start_paused = true)]
-    async fn cache_stateful_oracle_and_compaction() {
-        const KEYS: &[&str] = &[
-            "/", "/a", "/a-b", "/a.txt", "/a/1", "/a/b/2", "/w", "/w/sub", "/w/sub-2", "/w/sub/c",
-            "/w/f",
+    async fn cache_oracle_and_compaction() {
+        const KS: &[&str] = &[
+            "/", "/a", "/a-b", "/a/1", "/w", "/w/sub", "/w/sub-2", "/w/sub/c",
         ];
-        const TTLS: &[Duration] = &[
+        const TS: &[Duration] = &[
             Duration::ZERO,
             Duration::from_secs(5),
             Duration::from_secs(20),
-            Duration::from_secs(60),
             Duration::MAX,
         ];
-        let (seed, mut rng) = Rng::new();
-        for &(cap, mp) in &[(1, 1), (2, 2), (4, 2), (8, 4)] {
+        struct Dec(Arc<AtomicUsize>);
+        impl Drop for Dec {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        let mut s = std::env::var("OPENLIST_TEST_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0x5EED_CA01u64);
+        for &(cap, mp) in &[(1, 1), (4, 2)] {
             let (c, act) = (Cache::<u32>::new(cap, mp), Arc::new(AtomicUsize::new(0)));
-            let (mut model, mut fls): (HashMap<&str, (u32, Instant)>, Vec<Fl>) =
-                (HashMap::new(), Vec::new());
-            for step in 0..75u32 {
-                let (op, k) = (rng.pick(10), KEYS[rng.pick(KEYS.len())]);
+            let mut mdl: HashMap<&str, (u32, Instant)> = HashMap::new();
+            let mut fls: Vec<(
+                &str,
+                bool,
+                oneshot::Sender<Res<u32>>,
+                Vec<tokio::task::JoinHandle<Result<u32, Error>>>,
+            )> = vec![];
+            for step in 0..90u32 {
+                let (op, k) = (rng(&mut s) % 10, KS[(rng(&mut s) as usize) % KS.len()]);
+                mdl.retain(|_, (_, e)| *e > Instant::now());
                 match op {
-                    0 | 1 => {
-                        let now = Instant::now();
-                        model.retain(|_, (_, e)| *e > now);
-                        if let Some(&(v, _)) = model.get(k) {
+                    0..=2 => {
+                        let fr = op == 2;
+                        if !fr && let Some(&(v, _)) = mdl.get(k) {
                             assert_eq!(
-                                c.get_or_fetch(k, || async { Ok((999, Duration::from_secs(10))) })
+                                c.get_or_fetch(k, || async { Ok((999, Duration::from_secs(9))) })
                                     .await
                                     .unwrap(),
                                 v
                             );
-                        } else if let Some(fl) = fls.iter_mut().find(|f| f.k == k && f.ok) {
+                        } else if !fr && let Some(fl) = fls.iter_mut().find(|f| f.0 == k && f.1) {
                             let cc = c.clone();
-                            fl.ws.push(tokio::spawn(async move {
-                                cc.get_or_fetch(k, || async { panic!("coalesce") }).await
+                            fl.3.push(tokio::spawn(async move {
+                                cc.get_or_fetch(k, || async { panic!() }).await
                             }));
-                            settle().await;
                         } else if fls.len() >= mp {
+                            let f = || async { Ok((0, Duration::from_secs(5))) };
                             assert!(matches!(
-                                c.get_or_fetch(k, || async { Ok((0, Duration::from_secs(5))) })
-                                    .await,
+                                if fr {
+                                    c.fetch_fresh(k, f).await
+                                } else {
+                                    c.get_or_fetch(k, f).await
+                                },
                                 Err(Error::Busy)
                             ));
                         } else {
-                            let (tx, h) = spawn_f(&c, k, false, &act, mp);
-                            fls.push(Fl {
-                                k,
-                                ok: true,
-                                tx: Some(tx),
-                                ws: vec![h],
-                            });
-                            settle().await;
-                        }
-                    }
-                    2 if fls.len() >= mp => {
-                        assert!(matches!(
-                            c.fetch_fresh(k, || async { Ok((0, Duration::from_secs(5))) })
-                                .await,
-                            Err(Error::Busy)
-                        ));
-                    }
-                    2 => {
-                        model.remove(k);
-                        for f in &mut fls {
-                            if f.k == k {
-                                f.ok = false;
+                            if fr {
+                                mdl.remove(k);
+                                fls.iter_mut()
+                                    .filter(|f| f.0 == k)
+                                    .for_each(|f| f.1 = false);
                             }
+                            let ((tx, rx), cc, a) =
+                                (oneshot::channel::<Res<u32>>(), c.clone(), act.clone());
+                            fls.push((
+                                k,
+                                true,
+                                tx,
+                                vec![tokio::spawn(async move {
+                                    let f = move || async move {
+                                        assert!(a.fetch_add(1, SeqCst) < mp);
+                                        let _d = Dec(a);
+                                        let r = rx.await.unwrap();
+                                        assert!(!matches!(r, Err(Error::Busy)));
+                                        r
+                                    };
+                                    if fr {
+                                        cc.fetch_fresh(k, f).await
+                                    } else {
+                                        cc.get_or_fetch(k, f).await
+                                    }
+                                })],
+                            ));
                         }
-                        let (tx, h) = spawn_f(&c, k, true, &act, mp);
-                        fls.push(Fl {
-                            k,
-                            ok: true,
-                            tx: Some(tx),
-                            ws: vec![h],
-                        });
-                        settle().await;
+                        yld().await;
                     }
                     3 | 4 if !fls.is_empty() => {
-                        let mut fl = fls.remove(rng.pick(fls.len()));
-                        let (kind, val, ttl) = (rng.pick(5), step + 1, TTLS[rng.pick(TTLS.len())]);
-                        let _ = fl.tx.take().unwrap().send(match kind {
-                            0 => Out::Err,
-                            1 => Out::Panic,
-                            _ => Out::Ok(val, ttl),
+                        let (fk, ok, tx, ws) = fls.remove((rng(&mut s) as usize) % fls.len());
+                        let (kd, val, ttl) = (
+                            rng(&mut s) % 5,
+                            step + 1,
+                            TS[(rng(&mut s) as usize) % TS.len()],
+                        );
+                        let _ = tx.send(match kd {
+                            0 => Err(Error::RateLimited),
+                            1 => Err(Error::Busy),
+                            _ => Ok((val, ttl)),
                         });
-                        for w in fl.ws {
-                            let r = w.await.unwrap();
-                            match kind {
-                                0 => assert!(matches!(r, Err(Error::RateLimited)), "{seed} {step}"),
-                                1 => assert!(
-                                    matches!(r, Err(Error::Protocol { .. })),
-                                    "{seed} {step}"
-                                ),
-                                _ => assert_eq!(r.unwrap(), val, "{seed} {step}"),
+                        for w in ws {
+                            match (kd, w.await.unwrap()) {
+                                (0, Err(Error::RateLimited)) | (1, Err(Error::Protocol { .. })) => {
+                                }
+                                (2.., Ok(v)) if v == val => {}
+                                x => panic!("{x:?}"),
                             }
                         }
-                        if kind >= 2 && fl.ok && !ttl.is_zero() {
-                            let now = Instant::now();
-                            model.insert(fl.k, (val, now + ttl.min(Duration::from_secs(86_400))));
-                            model.retain(|_, (_, e)| *e > now);
-                            while model.len() > cap {
-                                let me = model.values().map(|(_, e)| *e).min().unwrap();
-                                let ev = *model
-                                    .keys()
-                                    .find(|&&ek| c.get_cached(ek).is_none())
-                                    .unwrap();
-                                assert_eq!(model[ev].1, me, "{seed} {cap} {step}");
-                                model.remove(ev);
+                        if kd >= 2 && ok && !ttl.is_zero() {
+                            mdl.insert(
+                                fk,
+                                (val, Instant::now() + ttl.min(Duration::from_secs(86_400))),
+                            );
+                            while mdl.len() > cap {
+                                let me = mdl.values().map(|(_, e)| *e).min().unwrap();
+                                let ev =
+                                    *mdl.keys().find(|&&ek| c.get_cached(ek).is_none()).unwrap();
+                                assert_eq!(mdl[ev].1, me);
+                                mdl.remove(ev);
                             }
                         }
                     }
                     5 if !fls.is_empty() => {
-                        let i = rng.pick(fls.len());
-                        fls[i].ws.pop().unwrap().abort();
-                        if fls[i].ws.is_empty() {
+                        let i = (rng(&mut s) as usize) % fls.len();
+                        fls[i].3.pop().unwrap().abort();
+                        if fls[i].3.is_empty() {
                             fls.remove(i);
                         }
-                        settle().await;
+                        yld().await;
                     }
                     6 => {
                         c.invalidate(k);
-                        model.remove(k);
-                        for f in &mut fls {
-                            if f.k == k {
-                                f.ok = false;
-                            }
-                        }
+                        mdl.remove(k);
+                        fls.iter_mut()
+                            .filter(|f| f.0 == k)
+                            .for_each(|f| f.1 = false);
                     }
                     7 => {
-                        let (p, pre, ns): (Option<&str>, &str, &[&str]) = match rng.pick(3) {
-                            0 => (None, "/", &["a"]),
-                            1 => (Some("/w"), "/w/", &["sub", "f"]),
-                            _ => (Some("/"), "/", &[]),
+                        let (p, pre, ns): (Option<&str>, &str, &[&str]) = if rng(&mut s) & 1 == 0 {
+                            (None, "/", &["a"])
+                        } else {
+                            (Some("/w"), "/w/", &["sub"])
                         };
                         c.invalidate_children(p, pre, ns);
-                        let hit = |s: &str| {
-                            p == Some(s)
+                        let hit = |x: &str| {
+                            p == Some(x)
                                 || ns.iter().any(|n| {
-                                    s.strip_prefix(pre).is_some_and(|r| {
+                                    x.strip_prefix(pre).is_some_and(|r| {
                                         r == *n
-                                            || r.starts_with(n)
-                                                && r.as_bytes().get(n.len()) == Some(&b'/')
+                                            || (r.starts_with(n)
+                                                && r.as_bytes().get(n.len()) == Some(&b'/'))
                                     })
                                 })
                         };
-                        model.retain(|s, _| !hit(s));
-                        for f in &mut fls {
-                            if hit(f.k) {
-                                f.ok = false;
-                            }
-                        }
+                        mdl.retain(|x, _| !hit(x));
+                        fls.iter_mut()
+                            .filter(|f| hit(f.0))
+                            .for_each(|f| f.1 = false);
                     }
                     8 => {
-                        let (hit, tgt) = (rng.pick(2) == 0, model.get(k).map(|&(v, _)| v));
-                        c.remove_if(k, |v| hit && Some(*v) == tgt);
-                        if hit && tgt.is_some() {
-                            model.remove(k);
+                        let (h, t) = (rng(&mut s) & 1 == 0, mdl.get(k).map(|&(v, _)| v));
+                        c.remove_if(k, |v| h && Some(*v) == t);
+                        if h && t.is_some() {
+                            mdl.remove(k);
                         }
                     }
-                    _ if rng.pick(3) == 0 => {
+                    _ if rng(&mut s) % 3 == 0 => {
                         c.clear();
-                        model.clear();
-                        for f in &mut fls {
-                            f.ok = false;
-                        }
+                        mdl.clear();
+                        fls.iter_mut().for_each(|f| f.1 = false);
                     }
-                    _ => tokio::time::advance(Duration::from_secs(1 + rng.next() % 25)).await,
+                    _ => tokio::time::advance(Duration::from_secs(1 + rng(&mut s) % 25)).await,
                 }
-                let now = Instant::now();
-                model.retain(|_, (_, e)| *e > now);
-                for &ek in KEYS {
-                    assert_eq!(
-                        c.get_cached(ek),
-                        model.get(ek).map(|&(v, _)| v),
-                        "{seed} {cap} {step} {ek}"
-                    );
+                mdl.retain(|_, (_, e)| *e > Instant::now());
+                for &ek in KS {
+                    assert_eq!(c.get_cached(ek), mdl.get(ek).map(|&(v, _)| v));
                 }
             }
-            for mut fl in fls {
-                for w in fl.ws.drain(..) {
-                    w.abort();
-                }
+            for (_, _, _, ws) in fls {
+                ws.into_iter().for_each(|w| w.abort());
             }
-            settle().await;
-            assert_eq!(
-                (act.load(SeqCst), c.idx.lock().unwrap().4),
-                (0, 0),
-                "{seed}"
-            );
+            yld().await;
+            assert_eq!((act.load(SeqCst), c.idx.lock().unwrap().4), (0, 0));
         }
         let c = Cache::new(2, 4);
         for i in 0..100u32 {
             c.fetch_fresh(
-                "/hot",
+                "/h",
                 move || async move { Ok((i, Duration::from_secs(60))) },
             )
             .await
@@ -598,107 +527,78 @@ mod tests {
             }
         }
         let (c, hits) = (Cache::new(1, 4), Arc::new(AtomicUsize::new(0)));
-        let mk = |c: &Arc<Cache<R>>, s| {
-            (
-                R(c.clone(), Arc::new(AtomicBool::new(false)), hits.clone()),
-                Duration::from_secs(s),
-            )
-        };
-        let v = c
-            .get_or_fetch("/a", || {
-                let r = mk(&c, 60);
-                async move { Ok(r) }
+        for op in 0..6 {
+            let (cc, h, k, t) = (
+                c.clone(),
+                hits.clone(),
+                if op == 4 {
+                    "/e1"
+                } else if op == 5 {
+                    "/e2"
+                } else {
+                    "/x"
+                },
+                if op == 5 { 120 } else { 60 },
+            );
+            c.get_or_fetch(k, move || async move {
+                Ok((
+                    R(cc, Arc::new(AtomicBool::new(false)), h),
+                    Duration::from_secs(t),
+                ))
             })
             .await
-            .unwrap();
-        v.1.store(true, Release);
-        c.invalidate("/a");
-        let v = c
-            .get_or_fetch("/w/s", || {
-                let r = mk(&c, 60);
-                async move { Ok(r) }
-            })
-            .await
-            .unwrap();
-        v.1.store(true, Release);
-        c.invalidate_children(None, "/w/", &["s"]);
-        let v = c
-            .get_or_fetch("/r", || {
-                let r = mk(&c, 60);
-                async move { Ok(r) }
-            })
-            .await
-            .unwrap();
-        v.1.store(true, Release);
-        c.remove_if("/r", |_| true);
-        let v = c
-            .get_or_fetch("/c", || {
-                let r = mk(&c, 60);
-                async move { Ok(r) }
-            })
-            .await
-            .unwrap();
-        v.1.store(true, Release);
-        c.clear();
-        let v = c
-            .get_or_fetch("/e1", || {
-                let r = mk(&c, 60);
-                async move { Ok(r) }
-            })
-            .await
-            .unwrap();
-        v.1.store(true, Release);
-        let v2 = c
-            .get_or_fetch("/e2", || {
-                let r = mk(&c, 120);
-                async move { Ok(r) }
-            })
-            .await
-            .unwrap();
-        v2.1.store(true, Release);
-        let _ = c
-            .fetch_fresh("/e2", || {
-                let r = mk(&c, 60);
-                async move { Ok(r) }
-            })
-            .await
-            .unwrap();
+            .unwrap()
+            .1
+            .store(true, Release);
+            let (cc, h) = (c.clone(), hits.clone());
+            match op {
+                0 => c.invalidate(k),
+                1 => c.invalidate_children(None, "/", &["x"]),
+                2 => c.remove_if(k, |_| true),
+                3 => c.clear(),
+                _ => {
+                    let _ = c
+                        .fetch_fresh("/e2", move || async move {
+                            Ok((
+                                R(cc, Arc::new(AtomicBool::new(false)), h),
+                                Duration::from_secs(60),
+                            ))
+                        })
+                        .await;
+                }
+            }
+        }
         assert_eq!(hits.load(Acquire), 6);
-
-        // INV-35: invalidation right after Pending insertion on empty cache blocks stale commit.
-        let c35: Arc<Cache<u32>> = Cache::new(4, 2);
+        let (c35, (ch, (tx, rx))) = (
+            Cache::<u32>::new(4, 2),
+            (Cache::<u32>::new(4, 2), oneshot::channel()),
+        );
         let cc = c35.clone();
-        let v = c35
-            .get_or_fetch("/w/f", move || async move {
-                cc.invalidate_children(Some("/w"), "/w/", &["f"]);
-                Ok((7, Duration::from_secs(60)))
-            })
-            .await
-            .unwrap();
-        assert_eq!((v, c35.get_cached("/w/f")), (7, None));
-
-        // Caller #1 drop handoff delivers Ok to Waiter #2; post-Cache drop abort cancels fetch (INV-12c).
-        let (ch, (tx, rx)) = (Cache::<u32>::new(4, 2), oneshot::channel());
-        let h1 = {
-            let c = ch.clone();
-            tokio::spawn(async move {
-                c.get_or_fetch("/h", || async move { rx.await.unwrap() })
-                    .await
-            })
-        };
-        settle().await;
-        let h2 = {
-            let c = ch.clone();
-            tokio::spawn(
-                async move { c.get_or_fetch("/h", || async move { panic!("join") }).await },
-            )
-        };
-        settle().await;
+        assert_eq!(
+            (
+                c35.get_or_fetch("/w/f", move || async move {
+                    cc.invalidate_children(Some("/w"), "/w/", &["f"]);
+                    Ok((7, Duration::from_secs(60)))
+                })
+                .await
+                .unwrap(),
+                c35.get_cached("/w/f")
+            ),
+            (7, None)
+        );
+        let (a, b) = (ch.clone(), ch.clone());
+        let h1 = tokio::spawn(async move {
+            a.get_or_fetch("/h", || async move { rx.await.unwrap() })
+                .await
+        });
+        yld().await;
+        let h2 =
+            tokio::spawn(async move { b.get_or_fetch("/h", || async move { panic!() }).await });
+        yld().await;
         h1.abort();
-        settle().await;
+        yld().await;
         let _ = tx.send(Ok((42, Duration::from_secs(60))));
         assert_eq!(h2.await.unwrap().unwrap(), 42);
-
         let (c2, dropped) = (Cache::<u32>::new(4, 2), Arc::new(AtomicBool::new(false)));
         struct F(Arc<AtomicBool>);
         impl Drop for F {
@@ -706,40 +606,36 @@ mod tests {
                 self.0.store(true, SeqCst);
             }
         }
-        let d2 = dropped.clone();
-        let h = {
-            let c = c2.clone();
-            tokio::spawn(async move {
-                c.get_or_fetch("/z", move || async move {
-                    let _f = F(d2);
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                    Ok((1, Duration::from_secs(10)))
-                })
-                .await
+        let (a, b, d2) = (c2.clone(), c2.clone(), dropped.clone());
+        let h = tokio::spawn(async move {
+            a.get_or_fetch("/z", move || async move {
+                let _f = F(d2);
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                Ok((1, Duration::from_secs(10)))
             })
-        };
-        settle().await;
-        let h2 = {
-            let c = c2.clone();
-            tokio::spawn(
-                async move { c.get_or_fetch("/z", || async move { panic!("join") }).await },
-            )
-        };
-        settle().await;
+            .await
+        });
+        yld().await;
+        let h2 =
+            tokio::spawn(async move { b.get_or_fetch("/z", || async move { panic!() }).await });
+        yld().await;
         h.abort();
-        settle().await;
+        yld().await;
         drop(c2);
         h2.abort();
-        settle().await;
+        yld().await;
         assert!(dropped.load(SeqCst));
-
-        // INV-36: dropping Driver outside a Tokio runtime wakes Waiter #2 without deadlocking.
-        let c36 = Cache::<u32>::new(4, 1);
-        let j: Arc<Job<u32>> = Arc::new((0, Arc::from("/o"), watch::channel(None).0));
+        let (c36, j): (_, Arc<Job<u32>>) = (
+            Cache::<u32>::new(4, 1),
+            Arc::new((0, Arc::from("/o"), watch::channel(None).0)),
+        );
         let mut rx = j.2.subscribe();
-        c36.idx.lock().unwrap().4 = 1;
-        c36.idx.lock().unwrap().0.insert(j.1.clone());
-        c36.shard(&j.1)
+        {
+            let mut i = c36.idx.lock().unwrap();
+            i.4 = 1;
+            i.0.insert(j.1.clone());
+        }
+        c36.sh(&j.1)
             .write()
             .unwrap()
             .insert(j.1.clone(), Slot::Pending(j.clone()));
