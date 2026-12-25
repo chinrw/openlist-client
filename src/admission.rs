@@ -1,84 +1,19 @@
-//! Request admission for one client: class budgets, shared slots and the
-//! client-wide cooldown that 429 and 503 responses start.
+//! Request admission: adaptive per-class budgets, shared API slots, and
+//! lock-free client-wide / provider-transfer cooldowns.
 
-use std::{
-    sync::{Arc, Mutex, MutexGuard},
-    time::{Duration, SystemTime},
-};
+use std::{future::Future, sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering, fence}}, time::{Duration, SystemTime}};
+use tokio::{sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore}, time::Instant};
+use crate::Error;
 
-use tokio::{
-    sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore},
-    time::Instant,
-};
+const RECOVERY_STREAK: u32 = 20;
 
-use crate::{
-    Error,
-    limit::{Pacer, RequestClass, Window},
-};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestClass { List, Link, Mutate, Control }
 
-/// How long one operation, retries included, may spend waiting out
-/// cooldowns before it gives up with [`Error::RateLimited`].
-pub(crate) struct WaitBudget {
-    remaining: Duration,
-}
-
+pub(crate) struct WaitBudget { remaining: Duration }
 impl WaitBudget {
-    pub(crate) fn new(total: Duration) -> Self {
-        Self { remaining: total }
-    }
-
-    /// Whether a pause of `wait` still fits.
-    pub(crate) fn covers(&self, wait: Duration) -> bool {
-        wait <= self.remaining
-    }
-}
-
-pub(crate) struct Admission {
-    slots: Arc<Semaphore>,
-    link: Mutex<Pacer>,
-    /// Serializes link admission, so one link request at a time holds a
-    /// slot while it waits for the pacer.
-    link_gate: AsyncMutex<()>,
-    mutate: Mutex<Pacer>,
-    mutate_gate: AsyncMutex<()>,
-    list: Mutex<Window>,
-    cooldown_until: Mutex<Instant>,
-    /// A pause started by the storage provider's own 429 or 503 on a file
-    /// transfer. It only holds back transfers, so a provider host cannot
-    /// stop OpenList API calls.
-    transfer_cooldown_until: Mutex<Instant>,
-    /// Wakes API cooldown waiters and sleeping pacers when the client-wide
-    /// pause is extended, so a call whose budget no longer covers the pause
-    /// fails at once.
-    cooldown_changed: Notify,
-    /// Wakes transfer cooldown waiters when either the client-wide pause or
-    /// the transfer pause is extended.
-    transfer_cooldown_changed: Notify,
-    /// Wakes list requests waiting for a window place.
-    window_changed: Notify,
-}
-
-/// Holds one shared slot, and for listings one window place, until dropped.
-pub(crate) struct Permit {
-    _window: Option<WindowPlace>,
-    _slot: OwnedSemaphorePermit,
-}
-
-/// A taken window place. Dropping it frees the place even when the acquire
-/// is cancelled while waiting for a slot.
-struct WindowPlace(Arc<Admission>);
-
-impl Drop for WindowPlace {
-    fn drop(&mut self) {
-        let has_free = {
-            let mut window = self.0.window();
-            window.leave();
-            window.has_free()
-        };
-        if has_free {
-            self.0.window_changed.notify_one();
-        }
-    }
+    pub(crate) fn new(total: Duration) -> Self { Self { remaining: total } }
+    pub(crate) fn covers(&self, wait: Duration) -> bool { wait <= self.remaining }
 }
 
 /// A snapshot of the adaptive limits, for logs and status pages.
@@ -95,618 +30,333 @@ pub struct Limits {
     pub cooldown: Duration,
 }
 
-impl Admission {
-    pub(crate) fn new(
-        slots: usize,
-        list_concurrency: usize,
-        link_rate: f64,
-        mutate_rate: f64,
-    ) -> Self {
-        Self {
-            slots: Arc::new(Semaphore::new(slots)),
-            link: Mutex::new(Pacer::new(link_rate)),
-            link_gate: AsyncMutex::new(()),
-            mutate: Mutex::new(Pacer::new(mutate_rate)),
-            mutate_gate: AsyncMutex::new(()),
-            list: Mutex::new(Window::new(list_concurrency)),
-            cooldown_until: Mutex::new(Instant::now()),
-            transfer_cooldown_until: Mutex::new(Instant::now()),
-            cooldown_changed: Notify::new(),
-            transfer_cooldown_changed: Notify::new(),
-            window_changed: Notify::new(),
-        }
-    }
+fn now_ns(e: Instant) -> u64 { Instant::now().saturating_duration_since(e).as_nanos().min(u64::MAX as u128) as u64 }
 
-    fn window(&self) -> MutexGuard<'_, Window> {
-        self.list.lock().expect("window mutex poisoned")
+#[derive(Default)]
+struct Cooldown { until_ns: AtomicU64, changed: Notify }
+impl Cooldown {
+    fn left(&self, epoch: Instant) -> Duration {
+        let dl = self.until_ns.load(Ordering::Acquire);
+        if dl == 0 { return Duration::ZERO; }
+        let now = now_ns(epoch);
+        if now < dl { return Duration::from_nanos(dl - now); }
+        let _ = self.until_ns.compare_exchange(dl, 0, Ordering::Release, Ordering::Relaxed); Duration::ZERO
     }
-
-    fn pacer(&self, class: RequestClass) -> MutexGuard<'_, Pacer> {
-        let pacer = match class {
-            RequestClass::Mutate => &self.mutate,
-            _ => &self.link,
-        };
-        pacer.lock().expect("pacer mutex poisoned")
+    fn extend(&self, epoch: Instant, delay: Duration) -> bool {
+        if delay.is_zero() { return false; }
+        let cand = now_ns(epoch).saturating_add(delay.as_nanos().min(u64::MAX as u128) as u64).max(1);
+        if self.until_ns.fetch_max(cand, Ordering::AcqRel) >= cand { return false; }
+        fence(Ordering::SeqCst); self.changed.notify_waiters(); true
     }
-
-    pub(crate) fn cooldown_left(&self) -> Duration {
-        let until = *self.cooldown_until.lock().expect("cooldown mutex poisoned");
-        until.saturating_duration_since(Instant::now())
-    }
-
-    pub(crate) fn limits(&self) -> Limits {
-        Limits {
-            link_rate: self.pacer(RequestClass::Link).rate(),
-            mutate_rate: self.pacer(RequestClass::Mutate).rate(),
-            list_window: self.window().size(),
-            cooldown: self.cooldown_left(),
-        }
-    }
-
-    /// Waits out any cooldown, then the class budget and a shared slot. A
-    /// cooldown that starts while the request is queued sends it back to
-    /// wait, so queued requests do not fire into a 429 pause.
-    pub(crate) async fn acquire(
-        self: &Arc<Self>,
-        class: RequestClass,
-        budget: &mut WaitBudget,
-    ) -> Result<Permit, Error> {
+    async fn wait(&self, b: &mut WaitBudget, left: impl Fn() -> Duration) -> Result<(), Error> {
         loop {
-            self.wait_cooldown(budget).await?;
-            let permit = match class {
-                RequestClass::Link | RequestClass::Mutate => {
-                    let gate = match class {
-                        RequestClass::Mutate => &self.mutate_gate,
-                        _ => &self.link_gate,
-                    };
-                    // Wait out the pacer delay under the gate without holding a
-                    // shared API slot, so paced classes do not starve listings
-                    // or login while sleeping. Reserve the grant only after the
-                    // slot is held (still under the gate), so grants cannot
-                    // pile up while slots are full and then fire together.
-                    let _gate = gate.lock().await;
-                    let slot = loop {
-                        let notified = self.cooldown_changed.notified();
-                        tokio::pin!(notified);
-                        notified.as_mut().enable();
-                        if !self.cooldown_left().is_zero() {
-                            break None;
-                        }
-                        let wait = self.pacer(class).delay(Instant::now());
-                        if !wait.is_zero() {
-                            tokio::select! {
-                                () = tokio::time::sleep(wait) => {}
-                                () = notified => {}
-                            }
-                            continue;
-                        }
-                        let slot = self.slot().await;
-                        if !self.cooldown_left().is_zero() {
-                            break None;
-                        }
-                        if self.pacer(class).reserve(Instant::now()).is_ok() {
-                            break Some(slot);
-                        }
-                        drop(slot);
-                    };
-                    let Some(slot) = slot else {
-                        continue;
-                    };
-                    Permit {
-                        _window: None,
-                        _slot: slot,
-                    }
-                }
-                RequestClass::List => {
-                    let window = self.window_place().await;
-                    Permit {
-                        _window: Some(window),
-                        _slot: self.slot().await,
-                    }
-                }
-                RequestClass::Control => Permit {
-                    _window: None,
-                    _slot: self.slot().await,
-                },
-            };
-            if self.cooldown_left().is_zero() {
-                return Ok(permit);
-            }
-        }
-    }
-
-    async fn slot(&self) -> OwnedSemaphorePermit {
-        let Ok(slot) = Arc::clone(&self.slots).acquire_owned().await else {
-            unreachable!("the slot semaphore is never closed");
-        };
-        slot
-    }
-
-    async fn window_place(self: &Arc<Self>) -> WindowPlace {
-        loop {
-            let changed = self.window_changed.notified();
-            tokio::pin!(changed);
-            // Registered before the check so a release in between is not
-            // missed.
-            changed.as_mut().enable();
-            if self.window().try_enter() {
-                return WindowPlace(Arc::clone(self));
-            }
-            changed.await;
-        }
-    }
-
-    async fn wait_cooldown(&self, budget: &mut WaitBudget) -> Result<(), Error> {
-        wait_out(budget, &self.cooldown_changed, || self.cooldown_left()).await
-    }
-
-    /// Time left in a pause a provider host started.
-    pub(crate) fn transfer_cooldown_left(&self) -> Duration {
-        let until = *self
-            .transfer_cooldown_until
-            .lock()
-            .expect("cooldown mutex poisoned");
-        until.saturating_duration_since(Instant::now())
-    }
-
-    /// Waits out both the client-wide pause and the transfer pause.
-    pub(crate) async fn wait_transfer_cooldown(
-        &self,
-        budget: &mut WaitBudget,
-    ) -> Result<(), Error> {
-        wait_out(budget, &self.transfer_cooldown_changed, || {
-            self.cooldown_left().max(self.transfer_cooldown_left())
-        })
-        .await
-    }
-
-    /// Pauses every new request of this client for `delay`.
-    pub(crate) fn extend_cooldown(&self, delay: Duration) {
-        // Anything past a day fails every budget anyway, and the cap keeps
-        // the deadline from overflowing `Instant`.
-        if extend(&self.cooldown_until, delay.min(Duration::from_secs(86_400))) {
-            self.cooldown_changed.notify_waiters();
-            self.transfer_cooldown_changed.notify_waiters();
-        }
-    }
-
-    /// Pauses new transfers for `delay`, at most five minutes, because the
-    /// value comes from a provider host rather than from OpenList.
-    pub(crate) fn extend_transfer_cooldown(&self, delay: Duration) {
-        if extend(&self.transfer_cooldown_until, delay.min(MAX_TRANSFER_PAUSE)) {
-            self.transfer_cooldown_changed.notify_waiters();
-        }
-    }
-
-    pub(crate) fn on_success(&self, class: RequestClass) {
-        match class {
-            RequestClass::Link | RequestClass::Mutate => self.pacer(class).on_success(),
-            RequestClass::List => {
-                let grew_free = {
-                    let mut window = self.window();
-                    window.on_success() && window.has_free()
-                };
-                if grew_free {
-                    self.window_changed.notify_one();
-                }
-            }
-            RequestClass::Control => {}
-        }
-    }
-
-    pub(crate) fn on_throttle(&self, class: RequestClass) {
-        match class {
-            RequestClass::Link | RequestClass::Mutate => {
-                self.pacer(class).on_throttle(Instant::now());
-            }
-            RequestClass::List => self.window().on_throttle(),
-            RequestClass::Control => {}
+            let w = left();
+            if w.is_zero() || !b.covers(w) { return if w.is_zero() { Ok(()) } else { Err(Error::RateLimited) }; }
+            let n = self.changed.notified(); tokio::pin!(n); n.as_mut().enable(); fence(Ordering::SeqCst);
+            let w = left();
+            if w.is_zero() || !b.covers(w) { return if w.is_zero() { Ok(()) } else { Err(Error::RateLimited) }; }
+            let t0 = Instant::now();
+            tokio::select! { () = tokio::time::sleep(w) => {} () = n => {} }
+            b.remaining = b.remaining.saturating_sub(t0.elapsed());
         }
     }
 }
 
-const MAX_TRANSFER_PAUSE: Duration = Duration::from_secs(300);
-
-async fn wait_out(
-    budget: &mut WaitBudget,
-    changed: &Notify,
-    left: impl Fn() -> Duration,
-) -> Result<(), Error> {
-    loop {
-        let notified = changed.notified();
-        tokio::pin!(notified);
-        // Registered before reading the deadline so an extension in between
-        // still wakes this waiter.
-        notified.as_mut().enable();
-        let wait = left();
-        if wait.is_zero() {
-            return Ok(());
-        }
-        if wait > budget.remaining {
-            return Err(Error::RateLimited);
-        }
-        let started = Instant::now();
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {}
-            () = notified => {}
-        }
-        budget.remaining = budget.remaining.saturating_sub(started.elapsed());
+struct Pacer { configured: f64, rate_bits: AtomicU64, state: Mutex<(f64, Duration, Instant, u32)>, gate: AsyncMutex<()> }
+impl Pacer {
+    fn new(rate: f64) -> Self { Self { configured: rate, rate_bits: AtomicU64::new(rate.to_bits()),
+        state: Mutex::new((rate, Duration::from_secs_f64(rate.recip()), Instant::now(), 0)), gate: AsyncMutex::new(()) } }
+    fn rate(&self) -> f64 { f64::from_bits(self.rate_bits.load(Ordering::Acquire)) }
+    fn try_reserve(&self, now: Instant, take: bool) -> Duration {
+        if self.configured.is_infinite() { return Duration::ZERO; }
+        let mut s = self.state.lock().expect("pacer");
+        if now < s.2 { s.2 - now } else { if take { s.2 = now + s.1; } Duration::ZERO }
+    }
+    fn adapt(&self, throttle_at: Option<Instant>) {
+        if self.configured.is_infinite() || (throttle_at.is_none() && self.rate() >= self.configured) { return; }
+        let (mut s, floor) = (self.state.lock().expect("pacer"), 0.1_f64.min(self.configured));
+        if throttle_at.is_some() { s.3 = 0; s.0 = (s.0 / 2.0).max(floor); }
+        else if s.0 >= self.configured || { s.3 += 1; s.3 < RECOVERY_STREAK } { return; }
+        else { s.3 = 0; s.0 = (s.0 + (self.configured / 10.0).max(floor)).min(self.configured); }
+        s.1 = Duration::from_secs_f64(s.0.recip());
+        if let Some(now) = throttle_at { s.2 = s.2.max(now + s.1); }
+        self.rate_bits.store(s.0.to_bits(), Ordering::Release);
     }
 }
 
-fn extend(until: &Mutex<Instant>, delay: Duration) -> bool {
-    let mut until = until.lock().expect("cooldown mutex poisoned");
-    let candidate = Instant::now() + delay;
-    if candidate > *until {
-        *until = candidate;
-        true
-    } else {
+struct Window { limit: u32, state: AtomicU64, waiters: AtomicUsize, adapt: Mutex<u32> }
+impl Window {
+    fn new(limit: usize) -> Self { let l = u32::try_from(limit).unwrap_or(u32::MAX);
+        Self { limit: l, state: AtomicU64::new(u64::from(l) << 32), waiters: AtomicUsize::new(0), adapt: Mutex::new(0) } }
+    fn size(&self) -> usize { (self.state.load(Ordering::Acquire) >> 32) as usize }
+    fn try_enter(&self) -> bool {
+        let mut c = self.state.load(Ordering::Acquire);
+        while (c as u32) < (c >> 32) as u32 {
+            match self.state.compare_exchange_weak(c, c + 1, Ordering::AcqRel, Ordering::Acquire) { Ok(_) => return true, Err(a) => c = a }
+        }
         false
+    }
+    fn leave(&self) -> bool { let p = self.state.fetch_sub(1, Ordering::SeqCst); (p as u32) - 1 < (p >> 32) as u32 }
+    fn adapt(&self, throttle: bool) -> bool {
+        if !throttle && self.size() >= self.limit as usize { return false; }
+        let (mut streak, old) = (self.adapt.lock().expect("window"), self.size() as u32);
+        if throttle {
+            *streak = 0; let next = (old / 2).max(1);
+            if next < old { self.state.fetch_sub(u64::from(old - next) << 32, Ordering::AcqRel); }
+            return false;
+        }
+        if old >= self.limit || { *streak += 1; *streak < RECOVERY_STREAK } { return false; }
+        *streak = 0; let p = self.state.fetch_add(1u64 << 32, Ordering::SeqCst);
+        (p as u32) < ((p >> 32) as u32) + 1
+    }
+}
+
+pub(crate) struct Admission {
+    epoch: Instant, slots: Arc<Semaphore>, link: Pacer, mutate: Pacer, list: Window,
+    cooldown: Cooldown, transfer_cooldown: Cooldown, window_changed: Notify,
+}
+pub(crate) struct Permit { _window: Option<WindowPlace>, _slot: OwnedSemaphorePermit }
+struct WindowPlace(Arc<Admission>);
+struct WaiterCount<'a>(&'a AtomicUsize);
+impl Drop for WindowPlace {
+    fn drop(&mut self) { if self.0.list.leave() && self.0.list.waiters.load(Ordering::SeqCst) > 0 { self.0.window_changed.notify_one(); } }
+}
+impl Drop for WaiterCount<'_> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
+
+impl Admission {
+    pub(crate) fn new(slots: usize, list_concurrency: usize, link_rate: f64, mutate_rate: f64) -> Self {
+        Self { epoch: Instant::now(), slots: Arc::new(Semaphore::new(slots)), link: Pacer::new(link_rate), mutate: Pacer::new(mutate_rate),
+            list: Window::new(list_concurrency), cooldown: Cooldown::default(), transfer_cooldown: Cooldown::default(), window_changed: Notify::new() }
+    }
+    fn pacer(&self, c: RequestClass) -> &Pacer { if c == RequestClass::Mutate { &self.mutate } else { &self.link } }
+    pub(crate) fn cooldown_left(&self) -> Duration { self.cooldown.left(self.epoch) }
+    pub(crate) fn transfer_cooldown_left(&self) -> Duration { self.transfer_cooldown.left(self.epoch) }
+    pub(crate) fn check_cooldown_budget(&self, b: &WaitBudget) -> Result<(), Error> { let l = self.cooldown_left(); if l.is_zero() || b.covers(l) { Ok(()) } else { Err(Error::RateLimited) } }
+    pub(crate) fn limits(&self) -> Limits { Limits { link_rate: self.link.rate(), mutate_rate: self.mutate.rate(), list_window: self.list.size(), cooldown: self.cooldown_left() } }
+    pub(crate) async fn acquire(self: &Arc<Self>, class: RequestClass, budget: &mut WaitBudget) -> Result<Permit, Error> {
+        loop {
+            self.check_cooldown_budget(budget)?;
+            self.cooldown.wait(budget, || self.cooldown_left()).await?;
+            let (window, slot) = match class {
+                RequestClass::Link | RequestClass::Mutate => {
+                    let p = self.pacer(class);
+                    if p.configured.is_infinite() { (None, self.slot().await) } else {
+                        let _g = p.gate.lock().await;
+                        (None, loop {
+                            if !self.cooldown_left().is_zero() { break None; }
+                            let w = p.try_reserve(Instant::now(), false);
+                            if !w.is_zero() { if self.race_cooldown(tokio::time::sleep(w)).await.is_none() { break None; } continue; }
+                            let Some(s) = self.slot().await else { break None };
+                            if !self.cooldown_left().is_zero() { break None; }
+                            if p.try_reserve(Instant::now(), true).is_zero() { break Some(s); }
+                        })
+                    }
+                }
+                RequestClass::List => { let Some(w) = self.window_place().await else { continue }; (Some(w), self.slot().await) }
+                RequestClass::Control => (None, self.slot().await),
+            };
+            let Some(slot) = slot else { continue };
+            let permit = Permit { _window: window, _slot: slot };
+            if self.cooldown_left().is_zero() { return Ok(permit); }
+        }
+    }
+    async fn race_cooldown<T>(&self, fut: impl Future<Output = T>) -> Option<T> {
+        tokio::pin!(fut);
+        loop {
+            let c = self.cooldown.changed.notified(); tokio::pin!(c); c.as_mut().enable(); fence(Ordering::SeqCst);
+            if !self.cooldown_left().is_zero() { return None; }
+            tokio::select! { v = &mut fut => return Some(v), () = c => if !self.cooldown_left().is_zero() { return None; } }
+        }
+    }
+    async fn slot(&self) -> Option<OwnedSemaphorePermit> {
+        if let Ok(s) = Arc::clone(&self.slots).try_acquire_owned() { return Some(s); }
+        Some(self.race_cooldown(Arc::clone(&self.slots).acquire_owned()).await?.expect("closed"))
+    }
+    async fn window_place(self: &Arc<Self>) -> Option<WindowPlace> {
+        if self.list.try_enter() { return Some(WindowPlace(Arc::clone(self))); }
+        self.list.waiters.fetch_add(1, Ordering::SeqCst); let _g = WaiterCount(&self.list.waiters);
+        self.race_cooldown(async { loop {
+            let ch = self.window_changed.notified(); tokio::pin!(ch); ch.as_mut().enable(); fence(Ordering::SeqCst);
+            if self.list.try_enter() { return WindowPlace(Arc::clone(self)); }
+            ch.await;
+        }}).await
+    }
+    pub(crate) async fn wait_transfer_cooldown(&self, b: &mut WaitBudget) -> Result<(), Error> { self.transfer_cooldown.wait(b, || self.cooldown_left().max(self.transfer_cooldown_left())).await }
+    pub(crate) fn extend_cooldown(&self, d: Duration) { if self.cooldown.extend(self.epoch, d.min(Duration::from_secs(86_400))) { self.transfer_cooldown.changed.notify_waiters(); } }
+    pub(crate) fn extend_transfer_cooldown(&self, d: Duration) { self.transfer_cooldown.extend(self.epoch, d.min(Duration::from_secs(300))); }
+    pub(crate) fn on_success(&self, c: RequestClass) { self.feedback(c, false); }
+    pub(crate) fn on_throttle(&self, c: RequestClass) { self.feedback(c, true); }
+    fn feedback(&self, c: RequestClass, throttle: bool) {
+        match c {
+            RequestClass::Link | RequestClass::Mutate => self.pacer(c).adapt(throttle.then(Instant::now)),
+            RequestClass::List if self.list.adapt(throttle) && self.list.waiters.load(Ordering::SeqCst) > 0 => self.window_changed.notify_one(),
+            _ => {}
+        }
     }
 }
 
 /// Parses `Retry-After` as seconds or an HTTP date.
 pub(crate) fn retry_after(value: Option<&str>, now: SystemTime) -> Option<Duration> {
-    let value = value?.trim();
-    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
-        // An overflowing number asks for more than any budget, so it must not
-        // turn into an early retry.
-        return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
-    }
-    httpdate::parse_http_date(value)
-        .ok()
-        .map(|date| date.duration_since(now).unwrap_or_default())
+    let v = value?.trim();
+    if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) { return Some(Duration::from_secs(v.parse().unwrap_or(u64::MAX))); }
+    httpdate::parse_http_date(v).ok().map(|d| d.duration_since(now).unwrap_or_default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::limit::RECOVERY_STREAK;
 
-    #[tokio::test(start_paused = true)]
-    async fn cooldown_beyond_the_budget_fails_without_waiting() {
-        let admission = Arc::new(Admission::new(4, 4, 1.0, 1.0));
-        admission.extend_cooldown(Duration::from_secs(30));
-        let mut budget = WaitBudget::new(Duration::from_secs(10));
-        let start = Instant::now();
-        let result = admission.acquire(RequestClass::List, &mut budget).await;
-        assert!(matches!(result, Err(Error::RateLimited)));
-        assert_eq!(start.elapsed(), Duration::ZERO);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn cooldown_within_the_budget_is_waited_out_and_charged() {
-        let admission = Arc::new(Admission::new(4, 4, 1.0, 1.0));
-        admission.extend_cooldown(Duration::from_secs(3));
-        let mut budget = WaitBudget::new(Duration::from_secs(10));
-        let start = Instant::now();
-        let _permit = admission
-            .acquire(RequestClass::Control, &mut budget)
-            .await
-            .unwrap();
-        assert_eq!(start.elapsed(), Duration::from_secs(3));
-        assert_eq!(budget.remaining, Duration::from_secs(7));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn wait_budget_is_cumulative_across_cooldowns() {
-        let admission = Arc::new(Admission::new(4, 4, 1.0, 1.0));
-        let mut budget = WaitBudget::new(Duration::from_secs(5));
-        admission.extend_cooldown(Duration::from_secs(3));
-        drop(
-            admission
-                .acquire(RequestClass::Control, &mut budget)
-                .await
-                .unwrap(),
-        );
-        assert_eq!(budget.remaining, Duration::from_secs(2));
-
-        admission.extend_cooldown(Duration::from_secs(3));
-        let start = Instant::now();
-        let result = admission.acquire(RequestClass::Control, &mut budget).await;
-        assert!(matches!(result, Err(Error::RateLimited)));
-        assert_eq!(start.elapsed(), Duration::ZERO);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn link_grants_follow_the_rate() {
-        let admission = Arc::new(Admission::new(8, 4, 2.0, 1.0));
-        let mut budget = WaitBudget::new(Duration::ZERO);
-        let start = Instant::now();
-        for _ in 0..5 {
-            drop(
-                admission
-                    .acquire(RequestClass::Link, &mut budget)
-                    .await
-                    .unwrap(),
-            );
+    struct Rng(u64);
+    impl Rng {
+        fn new() -> (u64, Self) {
+            let s = std::env::var("OPENLIST_TEST_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x5EED_0F11_5700_AD01);
+            (s, Self(s))
         }
-        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let z = (self.0 ^ (self.0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB); z ^ (z >> 31)
+        }
+        fn pick(&mut self, n: usize) -> usize { (self.next() as usize) % n }
+    }
+    async fn settle() { for _ in 0..4 { tokio::task::yield_now().await; } }
+
+    #[tokio::test(start_paused = true)]
+    async fn aimd_pacer_and_window_oracle() {
+        let (seed, mut rng) = Rng::new();
+        for &cfg in &[0.001, 0.05, 0.5, 1.0, 2.5, 100.0, f64::MAX, f64::INFINITY] {
+            let (pacer, mut rate, mut streak, mut next) = (Pacer::new(cfg), cfg, 0u32, Instant::now());
+            let (floor, step) = (0.1_f64.min(cfg), (cfg / 10.0).max(0.1_f64.min(cfg)));
+            for i in 0..150u32 {
+                let now = Instant::now();
+                match rng.pick(5) {
+                    0 => assert_eq!(pacer.try_reserve(now, false), if cfg.is_infinite() { Duration::ZERO } else { next.saturating_duration_since(now) }, "seed={seed} cfg={cfg} i={i}"),
+                    1 => {
+                        let exp = if cfg.is_infinite() { Duration::ZERO } else if now < next { next - now } else { next = now + Duration::from_secs_f64(rate.recip()); Duration::ZERO };
+                        assert_eq!(pacer.try_reserve(now, true), exp, "seed={seed} cfg={cfg} i={i}");
+                    }
+                    2 => { pacer.adapt(None); if !cfg.is_infinite() && rate < cfg { streak += 1; if streak == RECOVERY_STREAK { streak = 0; rate = (rate + step).min(cfg); } } }
+                    3 => { pacer.adapt(Some(now)); if !cfg.is_infinite() { streak = 0; rate = (rate / 2.0).max(floor); next = next.max(now + Duration::from_secs_f64(rate.recip())); } }
+                    _ => tokio::time::advance(Duration::from_millis(1 + (rng.next() % 1500))).await,
+                }
+                assert_eq!(pacer.rate().to_bits(), rate.to_bits(), "seed={seed} cfg={cfg} i={i}");
+                assert!(pacer.rate() >= floor && pacer.rate() <= cfg);
+            }
+            pacer.adapt(Some(Instant::now())); for _ in 0..200 { pacer.adapt(None); }
+            assert_eq!(pacer.rate().to_bits(), cfg.to_bits());
+        }
+        for &limit in &[1usize, 2, 4, 8] {
+            let (win, mut size, mut in_flight, mut streak) = (Window::new(limit), limit, 0usize, 0u32);
+            for i in 0..150u32 {
+                match rng.pick(4) {
+                    0 => { let ok = win.try_enter(); assert_eq!(ok, in_flight < size, "seed={seed} lim={limit} i={i}"); if ok { in_flight += 1; } }
+                    1 if in_flight > 0 => { in_flight -= 1; assert_eq!(win.leave(), in_flight < size, "seed={seed} lim={limit} i={i}"); }
+                    2 => {
+                        let mut gf = false;
+                        if size < limit { streak += 1; if streak == RECOVERY_STREAK { streak = 0; size += 1; gf = in_flight < size; } }
+                        assert_eq!(win.adapt(false), gf, "seed={seed} lim={limit} i={i}");
+                    }
+                    _ => { win.adapt(true); streak = 0; size = (size / 2).max(1); }
+                }
+                assert_eq!(win.size(), size); assert!(size >= 1 && size <= limit && in_flight <= limit);
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn pacer_sleep_does_not_hold_api_slot_and_wakes_on_cooldown() {
-        // Only 1 shared API slot: a link sleeping 10s for its pacer must not
-        // starve a listing or control call.
-        let admission = Arc::new(Admission::new(1, 1, 0.1, 1.0));
-        let mut budget = WaitBudget::new(Duration::from_secs(5));
-        drop(
-            admission
-                .acquire(RequestClass::Link, &mut budget)
-                .await
-                .unwrap(),
-        );
+    async fn admission_scheduler_cooldowns_inv11_and_cancellation() {
+        let adm = Arc::new(Admission::new(2, 2, f64::INFINITY, 0.5));
+        let (mut b, t0) = (WaitBudget::new(Duration::ZERO), Instant::now());
+        let (p1, p2) = (adm.acquire(RequestClass::Link, &mut b).await.unwrap(), adm.acquire(RequestClass::Link, &mut b).await.unwrap());
+        assert_eq!(t0.elapsed(), Duration::ZERO); drop((p1, p2));
+        adm.on_throttle(RequestClass::Link); assert_eq!(adm.limits().link_rate, f64::INFINITY);
+        drop(adm.acquire(RequestClass::Mutate, &mut b).await.unwrap()); drop(adm.acquire(RequestClass::Mutate, &mut b).await.unwrap());
+        assert_eq!(t0.elapsed(), Duration::from_secs(2));
+        adm.on_throttle(RequestClass::Mutate); assert_eq!((adm.limits().mutate_rate, adm.limits().list_window), (0.25, 2));
 
-        let waiting_link = {
-            let admission = Arc::clone(&admission);
-            tokio::spawn(async move {
-                let mut budget = WaitBudget::new(Duration::from_secs(5));
-                let result = admission.acquire(RequestClass::Link, &mut budget).await;
-                (result.map(|_| ()), Instant::now())
-            })
-        };
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(!waiting_link.is_finished());
-
-        // Control and List still take the sole slot immediately.
-        let before = Instant::now();
-        drop(
-            admission
-                .acquire(RequestClass::List, &mut budget)
-                .await
-                .unwrap(),
-        );
-        assert_eq!(before.elapsed(), Duration::ZERO);
-
-        // Extending cooldown past the link's budget fails it immediately.
-        let extended_at = Instant::now();
-        admission.extend_cooldown(Duration::from_secs(60));
-        let (result, failed_at) = waiting_link.await.unwrap();
-        assert!(matches!(result, Err(Error::RateLimited)));
-        assert_eq!(failed_at, extended_at);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn pacer_rechecks_after_mid_sleep_throttle() {
-        let admission = Arc::new(Admission::new(4, 4, 1.0, 1.0));
-        let mut budget = WaitBudget::new(Duration::ZERO);
-        drop(
-            admission
-                .acquire(RequestClass::Link, &mut budget)
-                .await
-                .unwrap(),
-        );
-
+        // BUG-21: pacer sleep releases API slot & rechecks mid-sleep throttle.
+        let adm = Arc::new(Admission::new(1, 1, 1.0, 1.0)); drop(adm.acquire(RequestClass::Link, &mut b).await.unwrap());
         let start = Instant::now();
-        let next = {
-            let admission = Arc::clone(&admission);
-            tokio::spawn(async move {
-                let mut budget = WaitBudget::new(Duration::ZERO);
-                admission
-                    .acquire(RequestClass::Link, &mut budget)
-                    .await
-                    .unwrap();
-                Instant::now()
-            })
-        };
+        let next = { let a = Arc::clone(&adm); tokio::spawn(async move { let mut b = WaitBudget::new(Duration::ZERO); drop(a.acquire(RequestClass::Link, &mut b).await.unwrap()); Instant::now() }) };
         tokio::time::sleep(Duration::from_millis(500)).await;
-        // Halves rate to 0.5/s (interval 2s) from t=0.5s -> next grant at t=2.5s.
-        admission.on_throttle(RequestClass::Link);
-        let admitted_at = next.await.unwrap();
-        assert_eq!(
-            admitted_at.duration_since(start),
-            Duration::from_millis(2500)
-        );
-    }
+        let before = Instant::now();
+        drop(adm.acquire(RequestClass::List, &mut b).await.unwrap()); drop(adm.acquire(RequestClass::Control, &mut b).await.unwrap());
+        assert_eq!(before.elapsed(), Duration::ZERO); adm.on_throttle(RequestClass::Link);
+        assert_eq!(next.await.unwrap().duration_since(start), Duration::from_millis(2500));
 
-    #[tokio::test(start_paused = true)]
-    async fn removals_are_paced_apart_from_links() {
-        let admission = Arc::new(Admission::new(8, 4, 1.0, 0.5));
-        let mut budget = WaitBudget::new(Duration::ZERO);
-        let start = Instant::now();
-        for class in [RequestClass::Mutate, RequestClass::Link] {
-            drop(admission.acquire(class, &mut budget).await.unwrap());
+        // BUG-22: Window recovery wakes parked List waiter immediately.
+        let adm = Arc::new(Admission::new(4, 2, 1.0, 1.0)); adm.on_throttle(RequestClass::List);
+        let held = adm.acquire(RequestClass::List, &mut b).await.unwrap();
+        let w = { let a = Arc::clone(&adm); tokio::spawn(async move { let mut b = WaitBudget::new(Duration::ZERO); a.acquire(RequestClass::List, &mut b).await.map(|_| Instant::now()) }) };
+        settle().await; assert!(!w.is_finished());
+        let at = Instant::now(); for _ in 0..RECOVERY_STREAK { adm.on_success(RequestClass::List); }
+        assert_eq!(w.await.unwrap().unwrap(), at); drop(held);
+
+        // INV-11 + INV-08: queued List (window_place & slot) + Control (slot) fail fast at elapsed=0 on cooldown > budget.
+        let adm = Arc::new(Admission::new(2, 1, 1.0, 1.0)); let held = adm.acquire(RequestClass::List, &mut b).await.unwrap();
+        let w_win = { let a = Arc::clone(&adm); tokio::spawn(async move { let mut b = WaitBudget::new(Duration::from_secs(5)); (a.acquire(RequestClass::List, &mut b).await.map(|_| ()), Instant::now()) }) };
+        settle().await; assert!(!w_win.is_finished());
+        let ext_at = Instant::now(); adm.extend_cooldown(Duration::from_secs(60));
+        let (res, at) = w_win.await.unwrap(); assert!(matches!(res, Err(Error::RateLimited)) && at == ext_at); drop(held);
+
+        let adm = Arc::new(Admission::new(1, 2, 1.0, 1.0)); let held = adm.acquire(RequestClass::Control, &mut b).await.unwrap();
+        let wl = { let a = Arc::clone(&adm); tokio::spawn(async move { let mut b = WaitBudget::new(Duration::from_secs(5)); (a.acquire(RequestClass::List, &mut b).await.map(|_| ()), Instant::now()) }) };
+        let wc = { let a = Arc::clone(&adm); tokio::spawn(async move { let mut b = WaitBudget::new(Duration::from_secs(5)); (a.acquire(RequestClass::Control, &mut b).await.map(|_| ()), Instant::now()) }) };
+        settle().await; assert_eq!(adm.list.state.load(Ordering::Acquire) as u32, 1);
+        let ext_at = Instant::now(); adm.extend_cooldown(Duration::from_secs(60));
+        let ((r1, t1), (r2, t2)) = (wl.await.unwrap(), wc.await.unwrap());
+        assert!(matches!(r1, Err(Error::RateLimited)) && t1 == ext_at && matches!(r2, Err(Error::RateLimited)) && t2 == ext_at);
+        assert_eq!(adm.list.state.load(Ordering::Acquire) as u32, 0); drop(held);
+
+        // BUG-02/03/24 + I-22/23: cumulative budget, monotonicity, caps (86400s/300s), API vs transfer isolation & wakeup.
+        let adm = Arc::new(Admission::new(4, 4, 1.0, 1.0));
+        assert!(adm.check_cooldown_budget(&WaitBudget::new(Duration::ZERO)).is_ok());
+        let mut cum = WaitBudget::new(Duration::from_secs(5));
+        adm.extend_cooldown(Duration::from_secs(3)); drop(adm.acquire(RequestClass::Control, &mut cum).await.unwrap());
+        adm.extend_cooldown(Duration::from_secs(3)); assert!(matches!(adm.acquire(RequestClass::Control, &mut cum).await, Err(Error::RateLimited)));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        adm.extend_cooldown(Duration::from_secs(10)); let t_start = Instant::now();
+        let api_w = { let a = Arc::clone(&adm); tokio::spawn(async move { let mut b = WaitBudget::new(Duration::from_secs(10)); a.acquire(RequestClass::List, &mut b).await.map(|_| Instant::now()) }) };
+        let tr_w = { let a = Arc::clone(&adm); tokio::spawn(async move { let mut b = WaitBudget::new(Duration::from_secs(10)); (a.wait_transfer_cooldown(&mut b).await, Instant::now()) }) };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let ext_at = Instant::now(); adm.extend_transfer_cooldown(Duration::from_secs(86_400));
+        assert_eq!(adm.transfer_cooldown_left(), Duration::from_secs(300));
+        let (tr, tt) = tr_w.await.unwrap(); assert!(matches!(tr, Err(Error::RateLimited)) && tt == ext_at);
+        assert_eq!(api_w.await.unwrap().unwrap().duration_since(t_start), Duration::from_secs(10));
+        tokio::time::advance(Duration::from_secs(300)).await;
+        adm.extend_cooldown(Duration::from_secs(10)); adm.extend_cooldown(Duration::from_secs(3));
+        assert_eq!(adm.cooldown_left(), Duration::from_secs(10));
+        assert!(matches!(adm.check_cooldown_budget(&WaitBudget::new(Duration::from_secs(5))), Err(Error::RateLimited)));
+        let tw = { let a = Arc::clone(&adm); tokio::spawn(async move { let mut b = WaitBudget::new(Duration::from_secs(12)); (a.wait_transfer_cooldown(&mut b).await, Instant::now()) }) };
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let ext_at = Instant::now(); adm.extend_cooldown(Duration::from_secs(100_000));
+        assert_eq!(adm.cooldown_left(), Duration::from_secs(86_400));
+        let (tr, tt) = tw.await.unwrap(); assert!(matches!(tr, Err(Error::RateLimited)) && tt == ext_at);
+
+        // I-24 / INV-08: randomized 4-class cancellation conserves slots & window places.
+        let (seed, mut rng) = Rng::new(); let adm = Arc::new(Admission::new(2, 2, 1.0, 1.0));
+        let classes = [RequestClass::List, RequestClass::Link, RequestClass::Mutate, RequestClass::Control];
+        let mut tasks = Vec::new();
+        for _ in 0..40 {
+            let (a, c) = (Arc::clone(&adm), classes[rng.pick(4)]);
+            tasks.push(tokio::spawn(async move { let mut b = WaitBudget::new(Duration::from_secs(5)); if let Ok(_p) = a.acquire(c, &mut b).await { tokio::time::sleep(Duration::from_millis(200)).await; } }));
+            if rng.pick(2) == 0 { tokio::time::advance(Duration::from_millis(50)).await; }
+            if rng.pick(2) == 0 && !tasks.is_empty() { let i = rng.pick(tasks.len()); tasks.swap_remove(i).abort(); }
         }
-        assert_eq!(
-            start.elapsed(),
-            Duration::ZERO,
-            "each class has its own grant"
-        );
-        drop(
-            admission
-                .acquire(RequestClass::Mutate, &mut budget)
-                .await
-                .unwrap(),
-        );
-        assert_eq!(start.elapsed(), Duration::from_secs(2));
-        admission.on_throttle(RequestClass::Mutate);
-        assert_eq!(admission.limits().mutate_rate, 0.25);
-        assert_eq!(admission.limits().link_rate, 1.0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn list_window_blocks_until_a_place_frees() {
-        let admission = Arc::new(Admission::new(8, 2, 1.0, 1.0));
-        let mut budget = WaitBudget::new(Duration::ZERO);
-        let first = admission
-            .acquire(RequestClass::List, &mut budget)
-            .await
-            .unwrap();
-        let _second = admission
-            .acquire(RequestClass::List, &mut budget)
-            .await
-            .unwrap();
-        let waiter = {
-            let admission = Arc::clone(&admission);
-            tokio::spawn(async move {
-                let mut budget = WaitBudget::new(Duration::ZERO);
-                admission
-                    .acquire(RequestClass::List, &mut budget)
-                    .await
-                    .map(|_| ())
-            })
-        };
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(!waiter.is_finished());
-        drop(first);
-        waiter.await.unwrap().unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn window_recovery_wakes_waiting_list_request_immediately() {
-        let admission = Arc::new(Admission::new(8, 2, 1.0, 1.0));
-        admission.on_throttle(RequestClass::List);
-        assert_eq!(admission.limits().list_window, 1);
-
-        let mut budget = WaitBudget::new(Duration::ZERO);
-        let _first = admission
-            .acquire(RequestClass::List, &mut budget)
-            .await
-            .unwrap();
-
-        let waiter = {
-            let admission = Arc::clone(&admission);
-            tokio::spawn(async move {
-                let mut budget = WaitBudget::new(Duration::ZERO);
-                admission
-                    .acquire(RequestClass::List, &mut budget)
-                    .await
-                    .map(|_| Instant::now())
-            })
-        };
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        assert!(!waiter.is_finished());
-
-        let recovered_at = Instant::now();
-        for _ in 0..RECOVERY_STREAK {
-            admission.on_success(RequestClass::List);
-        }
-        assert_eq!(admission.limits().list_window, 2);
-        let admitted_at = waiter.await.unwrap().unwrap();
-        assert_eq!(admitted_at, recovered_at);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_cooldown_that_starts_while_queued_is_waited_out() {
-        let admission = Arc::new(Admission::new(8, 1, 1.0, 1.0));
-        let mut budget = WaitBudget::new(Duration::from_secs(60));
-        let first = admission
-            .acquire(RequestClass::List, &mut budget)
-            .await
-            .unwrap();
-        let queued = {
-            let admission = Arc::clone(&admission);
-            tokio::spawn(async move {
-                let mut budget = WaitBudget::new(Duration::from_secs(60));
-                admission
-                    .acquire(RequestClass::List, &mut budget)
-                    .await
-                    .map(|_| Instant::now())
-            })
-        };
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let start = Instant::now();
-        admission.extend_cooldown(Duration::from_secs(30));
-        drop(first);
-        let admitted = queued.await.unwrap().unwrap();
-        assert!(admitted >= start + Duration::from_secs(30));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn an_extension_beyond_the_budget_fails_a_waiting_call_at_once() {
-        let admission = Arc::new(Admission::new(4, 4, 1.0, 1.0));
-        admission.extend_cooldown(Duration::from_secs(119));
-        let waiter = {
-            let admission = Arc::clone(&admission);
-            tokio::spawn(async move {
-                let mut budget = WaitBudget::new(Duration::from_secs(120));
-                let result = admission.acquire(RequestClass::List, &mut budget).await;
-                (result.map(|_| ()), Instant::now())
-            })
-        };
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let extended_at = Instant::now();
-        admission.extend_cooldown(Duration::from_secs(3600));
-        let (result, failed_at) = waiter.await.unwrap();
-        assert!(matches!(result, Err(Error::RateLimited)));
-        assert_eq!(failed_at, extended_at);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_provider_pause_holds_back_transfers_but_not_api_calls() {
-        let admission = Arc::new(Admission::new(4, 4, 1.0, 1.0));
-        admission.extend_transfer_cooldown(Duration::from_secs(86_400));
-        let mut budget = WaitBudget::new(Duration::from_secs(10));
-        admission
-            .acquire(RequestClass::List, &mut budget)
-            .await
-            .unwrap();
-        let result = admission.wait_transfer_cooldown(&mut budget).await;
-        assert!(matches!(result, Err(Error::RateLimited)));
-
-        let mut budget = WaitBudget::new(Duration::from_secs(600));
-        let start = Instant::now();
-        admission.wait_transfer_cooldown(&mut budget).await.unwrap();
-        assert_eq!(
-            start.elapsed(),
-            MAX_TRANSFER_PAUSE,
-            "capped at five minutes"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn transfer_cooldown_extension_wakes_transfers_without_failing_api_waiters() {
-        let admission = Arc::new(Admission::new(4, 4, 1.0, 1.0));
-        admission.extend_cooldown(Duration::from_secs(10));
-        let start = Instant::now();
-
-        let api_waiter = {
-            let admission = Arc::clone(&admission);
-            tokio::spawn(async move {
-                let mut budget = WaitBudget::new(Duration::from_secs(10));
-                admission
-                    .acquire(RequestClass::List, &mut budget)
-                    .await
-                    .map(|_| Instant::now())
-            })
-        };
-        let transfer_waiter = {
-            let admission = Arc::clone(&admission);
-            tokio::spawn(async move {
-                let mut budget = WaitBudget::new(Duration::from_secs(10));
-                let result = admission.wait_transfer_cooldown(&mut budget).await;
-                (result, Instant::now())
-            })
-        };
-
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let extended_at = Instant::now();
-        admission.extend_transfer_cooldown(Duration::from_secs(60));
-
-        let (transfer_res, transfer_at) = transfer_waiter.await.unwrap();
-        assert!(matches!(transfer_res, Err(Error::RateLimited)));
-        assert_eq!(transfer_at, extended_at);
-
-        let api_at = api_waiter.await.unwrap().unwrap();
-        assert_eq!(api_at.duration_since(start), Duration::from_secs(10));
+        for t in tasks { t.abort(); } settle().await;
+        assert_eq!((adm.slots.available_permits(), adm.list.state.load(Ordering::Acquire) as u32), (2, 0), "seed={seed}");
     }
 
     #[test]
-    fn retry_after_accepts_seconds_and_dates() {
+    fn retry_after_parsing() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         assert_eq!(retry_after(Some(" 7 "), now), Some(Duration::from_secs(7)));
         assert_eq!(retry_after(Some("0"), now), Some(Duration::ZERO));
-        let date = httpdate::fmt_http_date(now + Duration::from_secs(30));
-        assert_eq!(retry_after(Some(&date), now), Some(Duration::from_secs(30)));
-        let past = httpdate::fmt_http_date(now - Duration::from_secs(30));
-        assert_eq!(retry_after(Some(&past), now), Some(Duration::ZERO));
-        assert_eq!(retry_after(Some("-5"), now), None);
-        assert_eq!(retry_after(Some(""), now), None);
-        assert_eq!(retry_after(Some("soon"), now), None);
-        assert_eq!(retry_after(None, now), None);
-        assert_eq!(
-            retry_after(Some("99999999999999999999999"), now),
-            Some(Duration::from_secs(u64::MAX))
-        );
+        assert_eq!(retry_after(Some(&httpdate::fmt_http_date(now + Duration::from_secs(30))), now), Some(Duration::from_secs(30)));
+        assert_eq!(retry_after(Some(&httpdate::fmt_http_date(now - Duration::from_secs(30))), now), Some(Duration::ZERO));
+        assert_eq!(retry_after(Some("99999999999999999999999"), now), Some(Duration::from_secs(u64::MAX)));
+        for bad in [Some("-5"), Some(""), Some("soon"), None] { assert_eq!(retry_after(bad, now), None); }
     }
 }
+
+
