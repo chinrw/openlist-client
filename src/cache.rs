@@ -362,12 +362,13 @@ mod tests {
                 Arc::new(AtomicUsize::new(0)),
                 HashMap::<&str, (u32, Instant)>::new(),
             );
-            let mut fls: Vec<(
-                &str,
+            type Flight<'a> = (
+                &'a str,
                 bool,
                 oneshot::Sender<Res<u32>>,
                 Vec<tokio::task::JoinHandle<Result<u32, Error>>>,
-            )> = vec![];
+            );
+            let mut fls: Vec<Flight<'_>> = vec![];
             for step in 0..90u32 {
                 let (op, k) = (rng(&mut s) % 10, KS[(rng(&mut s) as usize) % KS.len()]);
                 mdl.retain(|_, (_, e)| *e > Instant::now());
@@ -505,7 +506,7 @@ mod tests {
                             mdl.remove(k);
                         }
                     }
-                    _ if rng(&mut s) % 3 == 0 => {
+                    _ if rng(&mut s).is_multiple_of(3) => {
                         c.clear();
                         mdl.clear();
                         fls.iter_mut().for_each(|f| f.1 = false);
