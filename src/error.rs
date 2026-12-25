@@ -2,342 +2,192 @@
 
 use crate::limit::RequestClass;
 
-/// Everything a request can fail with.
-///
-/// Errors are `Clone` because one upstream request can answer several
-/// concurrent callers (see the caches), and each caller gets its own copy.
-/// `Display` never includes response bodies, which can echo tokens and
-/// signed URLs.
+/// Everything a request can fail with. `Display` never includes response bodies.
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// OpenList reported that the object does not exist.
-    #[error("{path} does not exist on OpenList")]
-    NotFound { path: String },
-    /// OpenList answered with a business error code.
-    #[error("OpenList answered code {code} for {path}")]
-    Api {
-        code: i64,
-        path: String,
-        message: String,
-    },
-    /// The HTTP status was not a success. It comes from OpenList, or from
-    /// the provider for [`crate::Transfer::error_for_status`].
-    #[error("HTTP {status} for {path}")]
-    Http {
-        status: u16,
-        path: String,
-        body: String,
-    },
-    /// The request never produced a complete response.
-    #[error("request for {path} failed: {message}")]
-    Transport {
-        path: String,
-        message: String,
-        retryable: bool,
-    },
-    /// OpenList refused the configured credentials: the login failed, or
-    /// it rejected a token given with [`crate::Config::with_token`].
-    #[error("OpenList login failed (code {code})")]
-    Login { code: i64, message: String },
-    /// OpenList asked the client to pause for longer than the wait budget
-    /// allows.
-    #[error("OpenList is throttling requests beyond the wait budget")]
-    RateLimited,
-    /// Too many link fetches for distinct files are already waiting.
-    #[error("too many link requests are waiting for OpenList")]
-    Busy,
-    /// Pages of one listing did not add up to the reported total.
-    #[error("listing of {path} is incomplete: got {got} of {total} entries")]
-    Incomplete {
-        path: String,
-        got: usize,
-        total: u64,
-    },
-    /// The response did not have the expected shape.
-    #[error("unexpected response for {path}: {message}")]
-    Protocol { path: String, message: String },
-    /// A path or entry name that cannot be sent to OpenList.
-    #[error("invalid OpenList path {path:?}")]
-    InvalidPath { path: String },
+    #[error("{path} does not exist on OpenList")] NotFound { path: String },
+    #[error("OpenList answered code {code} for {path}")] Api { code: i64, path: String, message: String },
+    #[error("HTTP {status} for {path}")] Http { status: u16, path: String, body: String },
+    #[error("request for {path} failed: {message}")] Transport { path: String, message: String, retryable: bool },
+    #[error("OpenList login failed (code {code})")] Login { code: i64, message: String },
+    #[error("OpenList is throttling requests beyond the wait budget")] RateLimited,
+    #[error("too many link requests are waiting for OpenList")] Busy,
+    #[error("listing of {path} is incomplete: got {got} of {total} entries")] Incomplete { path: String, got: usize, total: u64 },
+    #[error("unexpected response for {path}: {message}")] Protocol { path: String, message: String },
+    #[error("invalid OpenList path {path:?}")] InvalidPath { path: String },
 }
 
 /// The three outcomes a storage layer must tell apart.
-///
-/// Only [`ErrorKind::NotFound`] is evidence that something is gone. A scanner
-/// must never mark files missing on [`ErrorKind::Unavailable`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorKind {
-    /// OpenList said the object does not exist.
-    NotFound,
-    /// OpenList or the provider could not answer right now.
-    Unavailable,
-    /// OpenList answered with an error that retrying will not change.
-    Upstream,
-}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum ErrorKind { NotFound, Unavailable, Upstream }
 
-/// Substrings 115 uses when it throttles a caller (error code 770004).
 const THROTTLE_MARKERS: &[&str] = &["770004", "访问上限", "访问频繁"];
-/// A provider marker for blocked content, which never succeeds on retry.
 const PERMANENT_MARKERS: &[&str] = &["违规内容"];
-/// OpenList's message for a missing object (`errs.ObjectNotFound`).
 pub(crate) const NOT_FOUND_MARKER: &str = "object not found";
+const ALL_MARKERS: [&str; 5] = ["770004", "访问上限", "访问频繁", "违规内容", NOT_FOUND_MARKER];
+const ERROR_BODY_LIMIT: usize = 64 * 1024;
+const MAX_BODY_CHARS: usize = 1024;
+const WIN: usize = 256;
+
+fn has_marker(text: &str, markers: &[&str]) -> bool { markers.iter().any(|m| text.contains(m)) }
 
 impl Error {
     pub fn kind(&self) -> ErrorKind {
         match self {
             Self::NotFound { .. } => ErrorKind::NotFound,
-            Self::Api { code, message, .. } => {
-                if (*code == 401 || *code >= 500) && !has_marker(message, PERMANENT_MARKERS) {
-                    ErrorKind::Unavailable
-                } else {
-                    ErrorKind::Upstream
-                }
-            }
             Self::InvalidPath { .. } => ErrorKind::Upstream,
-            Self::Http { .. }
-            | Self::Transport { .. }
-            | Self::Login { .. }
-            | Self::RateLimited
-            | Self::Busy
-            | Self::Incomplete { .. }
-            | Self::Protocol { .. } => ErrorKind::Unavailable,
+            Self::Api { code, message, .. } if (*code == 401 || *code >= 500) && !has_marker(message, PERMANENT_MARKERS) => ErrorKind::Unavailable,
+            Self::Api { .. } => ErrorKind::Upstream,
+            Self::Http { body, .. } if has_marker(body, PERMANENT_MARKERS) => ErrorKind::Upstream,
+            _ => ErrorKind::Unavailable,
         }
     }
 
-    /// Whether the provider is probably throttling this class of request.
-    ///
-    /// A link request reaches the provider every time, and OpenList sometimes
-    /// turns 115's 770004 into a bare 500, so any transient 5xx on a link
-    /// counts. Listings are usually served from OpenList's cache, so only an
-    /// explicit marker counts for them.
     pub(crate) fn signals_throttle(&self, class: RequestClass) -> bool {
         let link = class == RequestClass::Link;
         match self {
-            Self::Api { code, message, .. } => {
-                has_marker(message, THROTTLE_MARKERS)
-                    || (link && *code == 500 && self.is_retryable())
-            }
-            Self::Http { status, body, .. } => {
-                has_marker(body, THROTTLE_MARKERS)
-                    || (link && *status >= 500 && self.is_retryable())
-            }
+            Self::Api { code, message, .. } => has_marker(message, THROTTLE_MARKERS) || (link && *code == 500 && self.is_retryable()),
+            Self::Http { status, body, .. } => has_marker(body, THROTTLE_MARKERS) || (link && *status >= 500 && self.is_retryable()),
             _ => false,
         }
     }
 
-    /// Whether the same request may succeed if sent again: a transient 5xx,
-    /// 408 or 429, or a connection that failed. A missing object or blocked
-    /// content never qualifies, whatever the status.
-    ///
-    /// The client already retried API calls, so callers use this for what
-    /// it does not retry, such as reading a [`crate::Transfer`].
     pub fn is_retryable(&self) -> bool {
         match self {
-            Self::Api { code, message, .. } => {
-                *code == 500
-                    && !has_marker(message, PERMANENT_MARKERS)
-                    && !message.contains(NOT_FOUND_MARKER)
-            }
-            Self::Http { status, body, .. } => {
-                // 501 and 505 report a missing capability, not a passing fault.
-                matches!(status, 408 | 429 | 500 | 502..=504 | 506..=599)
-                    && !has_marker(body, PERMANENT_MARKERS)
-                    && !body.contains(NOT_FOUND_MARKER)
-            }
+            Self::Api { code, message, .. } => *code == 500 && !has_marker(message, PERMANENT_MARKERS) && !message.contains(NOT_FOUND_MARKER),
+            Self::Http { status, body, .. } => matches!(status, 408 | 429 | 500 | 502..=504 | 506..=599) && !has_marker(body, PERMANENT_MARKERS) && !body.contains(NOT_FOUND_MARKER),
             Self::Transport { retryable, .. } => *retryable,
             _ => false,
         }
     }
 
-    /// Whether the provider refused the content itself, as 115 does with
-    /// 违规内容. Retrying or refreshing the link never helps.
-    pub fn is_blocked(&self) -> bool {
-        match self {
-            Self::Api { message, .. } => has_marker(message, PERMANENT_MARKERS),
-            Self::Http { body, .. } => has_marker(body, PERMANENT_MARKERS),
-            _ => false,
-        }
-    }
-
-    /// OpenList answers 401 inside a 200 response when the token expired, was
-    /// revoked, or the password changed.
-    pub(crate) fn is_auth_expired(&self) -> bool {
-        matches!(self, Self::Api { code: 401, .. })
-    }
+    pub fn is_blocked(&self) -> bool { matches!(self, Self::Api { message: s, .. } | Self::Http { body: s, .. } if has_marker(s, PERMANENT_MARKERS)) }
+    pub(crate) fn is_auth_expired(&self) -> bool { matches!(self, Self::Api { code: 401, .. }) }
+    pub(crate) fn protocol(path: &str, message: impl Into<String>) -> Self { Self::Protocol { path: path.to_owned(), message: message.into() } }
 
     pub(crate) fn transport(path: &str, error: reqwest::Error) -> Self {
-        // A body cut short while streaming surfaces as a decode error.
-        let retryable = error.is_timeout()
-            || error.is_connect()
-            || error.is_body()
-            || error.is_decode()
-            || error.is_request();
-        // Without the URL, which can carry a signed provider link.
+        let retryable = error.is_timeout() || error.is_connect() || error.is_body() || error.is_decode() || error.is_request();
         let error = error.without_url();
-        let mut message = error.to_string();
-        let mut source = std::error::Error::source(&error);
-        while let Some(cause) = source {
-            message.push_str(": ");
-            message.push_str(&cause.to_string());
-            source = cause.source();
-        }
-        Self::Transport {
-            path: path.to_owned(),
-            message,
-            retryable,
-        }
-    }
-
-    pub(crate) fn protocol(path: &str, message: impl Into<String>) -> Self {
-        Self::Protocol {
-            path: path.to_owned(),
-            message: message.into(),
-        }
+        let (mut message, mut src) = (error.to_string(), std::error::Error::source(&error));
+        while let Some(c) = src { message.push_str(": "); message.push_str(&c.to_string()); src = c.source(); }
+        Self::Transport { path: path.to_owned(), message, retryable }
     }
 }
 
-/// Bytes of a failed response read for classification. Error pages can be
-/// long HTML whose only signal comes late.
-const ERROR_BODY_LIMIT: usize = 64 * 1024;
-
-/// Reads the start of an error response's body, for [`clean_body`].
 pub(crate) async fn error_prefix(response: &mut reqwest::Response) -> Vec<u8> {
-    let cap = response.content_length().map_or(0, |len| {
-        usize::try_from(len)
-            .unwrap_or(usize::MAX)
-            .min(ERROR_BODY_LIMIT)
-    });
+    let cap = response.content_length().map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX).min(ERROR_BODY_LIMIT));
     let mut prefix = Vec::with_capacity(cap);
     while prefix.len() < ERROR_BODY_LIMIT {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                let take = chunk.len().min(ERROR_BODY_LIMIT - prefix.len());
-                prefix.extend_from_slice(&chunk[..take]);
-            }
-            _ => break,
-        }
+        let Ok(Some(c)) = response.chunk().await else { break };
+        prefix.extend_from_slice(&c[..c.len().min(ERROR_BODY_LIMIT - prefix.len())]);
     }
     prefix
 }
 
-fn has_marker(text: &str, markers: &[&str]) -> bool {
-    markers.iter().any(|marker| text.contains(marker))
-}
-
-fn contains_url_scheme(text: &str) -> bool {
-    text.as_bytes()
-        .windows(7)
-        .any(|w| w.eq_ignore_ascii_case(b"http://"))
-        || text
-            .as_bytes()
-            .windows(8)
-            .any(|w| w.eq_ignore_ascii_case(b"https://"))
-}
-
-/// Keeps a bounded, single-line copy of an error body for logs.
+/// Streaming single-pass body normalizer: strips closed HTML tags/comments, collapses
+/// whitespace/controls, caps at 1024 chars, redacts URLs, and preserves all markers.
 pub(crate) fn clean_body(bytes: &[u8]) -> String {
-    const MAX_CHARS: usize = 1024;
-    // Markup and line breaks can split a marker, as in
-    // "object <b>not\nfound</b>", so the whole prefix is normalized before
-    // it is cut and searched.
-    let lossy = String::from_utf8_lossy(bytes);
-    let text = strip_and_collapse(&lossy);
-    let cut = text
-        .char_indices()
-        .nth(MAX_CHARS)
-        .map_or(text.len(), |(idx, _)| idx);
-    let truncated = cut < text.len();
-    let prefix = text[..cut].trim_end();
-    // Error pages and driver messages sometimes quote a signed link, and
-    // these strings end up in Debug output and logs.
-    let has_url = contains_url_scheme(prefix);
-    if !truncated && !has_url {
-        return text;
-    }
-    let mut out = if has_url {
-        let mut redacted = String::with_capacity(prefix.len());
-        for (i, word) in prefix.split(' ').enumerate() {
-            if i > 0 {
-                redacted.push(' ');
-            }
-            if contains_url_scheme(word) {
-                redacted.push_str("<url>");
-            } else {
-                redacted.push_str(word);
-            }
-        }
-        redacted
-    } else {
-        prefix.to_owned()
-    };
-    // Retries and throttling are decided on this text, so a marker past the
-    // cut (or inside a redacted word) is kept.
-    let markers = THROTTLE_MARKERS
-        .iter()
-        .chain(PERMANENT_MARKERS)
-        .chain([&NOT_FOUND_MARKER]);
-    for marker in markers {
-        if text.contains(marker) && !out.contains(marker) {
-            out.push_str(" ... ");
-            out.push_str(marker);
-        }
-    }
-    out
-}
-
-/// Drops closed HTML tags, comments and doctypes while collapsing runs of
-/// whitespace and control characters into single spaces in one pass.
-///
-/// An unclosed `<` (as in `"a<b: 违规内容"` or a tag cut off at
-/// `ERROR_BODY_LIMIT`) is kept literally instead of swallowing the suffix.
-/// Tags leave no space behind, so a marker split by inline markup, as in
-/// `"违规<i>内容</i>"`, is whole again.
-fn strip_and_collapse(text: &str) -> String {
-    let mut out = String::with_capacity(text.len().min(4096));
-    let mut last_space = true;
-    let mut rest = text;
-    let mut maybe_has_gt = true;
-    let mut maybe_has_comment_end = true;
-    while let Some(ch) = rest.chars().next() {
-        if ch == '<' && maybe_has_gt {
-            let after_lt = &rest[1..];
-            if let Some(comment) = after_lt.strip_prefix("!--") {
-                if maybe_has_comment_end {
-                    if let Some(end) = comment.find("-->") {
-                        rest = &comment[end + 3..];
-                        continue;
-                    }
-                    maybe_has_comment_end = false;
+    let mut s = CleanSink { prefix: String::with_capacity(bytes.len().min(MAX_BODY_CHARS)), chars: 0, truncated: false, pending_space: false, win: [0; WIN], win_len: 0, found: 0 };
+    let (mut i, mut maybe_gt, mut maybe_cmt) = (0, true, true);
+    while i < bytes.len() {
+        let next = bytes[i..].iter().position(|&b| b == b'<').map_or(bytes.len(), |p| i + p);
+        if next > i { s.push_raw(&bytes[i..next]); }
+        if next == bytes.len() { break; }
+        let after = &bytes[next + 1..];
+        if maybe_gt {
+            if let Some(cmt) = after.strip_prefix(b"!--") {
+                if maybe_cmt {
+                    if let Some(end) = cmt.windows(3).position(|w| w == b"-->") { i = next + 7 + end; continue; }
+                    maybe_cmt = false;
                 }
-            } else if after_lt
-                .as_bytes()
-                .first()
-                .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?'))
-            {
-                match after_lt.find(['>', '<']) {
-                    Some(pos) if after_lt.as_bytes()[pos] == b'>' => {
-                        rest = &after_lt[pos + 1..];
-                        continue;
-                    }
-                    None => maybe_has_gt = false,
+            } else if after.first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'/' | b'!' | b'?')) {
+                match after.iter().position(|&b| matches!(b, b'>' | b'<')) {
+                    Some(pos) if after[pos] == b'>' => { i = next + 2 + pos; continue; }
+                    None => maybe_gt = false,
                     Some(_) => {}
                 }
             }
         }
-        rest = &rest[ch.len_utf8()..];
-        if ch.is_whitespace() || ch.is_control() {
-            if !last_space {
-                out.push(' ');
-                last_space = true;
+        s.emit("<", 1); i = next + 1;
+    }
+    s.scan_win();
+    if s.prefix.ends_with(' ') { s.prefix.pop(); }
+    let has_url = has_url_scheme(&s.prefix);
+    if !s.truncated && !has_url { return s.prefix; }
+    let mut out = if has_url { redact_urls(&s.prefix) } else { s.prefix };
+    for (bit, m) in ALL_MARKERS.iter().enumerate() { if (s.found & (1 << bit)) != 0 && !out.contains(m) { out.push_str(" ... "); out.push_str(m); } }
+    out
+}
+
+struct CleanSink { prefix: String, chars: usize, truncated: bool, pending_space: bool, win: [u8; WIN], win_len: usize, found: u8 }
+
+impl CleanSink {
+    fn push_raw(&mut self, bytes: &[u8]) {
+        for chunk in bytes.utf8_chunks() {
+            let (s, b, mut i) = (chunk.valid(), chunk.valid().as_bytes(), 0);
+            while i < b.len() {
+                let start = i;
+                while i < b.len() && b[i] > b' ' && b[i] < 0x7F { i += 1; }
+                if i > start { self.emit(&s[start..i], i - start); continue; }
+                if b[i] <= b' ' || b[i] == 0x7F { self.pending_space |= self.chars > 0; i += 1; continue; }
+                let ch = s[i..].chars().next().unwrap();
+                let end = i + ch.len_utf8();
+                if ch.is_whitespace() || ch.is_control() { self.pending_space |= self.chars > 0; } else { self.emit(&s[i..end], 1); }
+                i = end;
             }
-        } else {
-            out.push(ch);
-            last_space = false;
+            if !chunk.invalid().is_empty() { self.emit("\u{FFFD}", 1); }
         }
     }
-    if last_space && !out.is_empty() {
-        out.pop();
+
+    fn emit(&mut self, s: &str, count: usize) {
+        for (part, n) in [(if self.pending_space { " " } else { "" }, 1), (s, count)] {
+            if part.is_empty() { continue; }
+            self.pending_space = false;
+            let mut data = part.as_bytes();
+            while !data.is_empty() && self.found != 0b1_1111 {
+                let take = data.len().min(WIN - self.win_len);
+                self.win[self.win_len..self.win_len + take].copy_from_slice(&data[..take]);
+                self.win_len += take; data = &data[take..];
+                if self.win_len == WIN { self.scan_win(); self.win.copy_within(WIN - 15.., 0); self.win_len = 15; }
+            }
+            if self.chars >= MAX_BODY_CHARS { self.truncated = true; continue; }
+            let rem = MAX_BODY_CHARS - self.chars;
+            if n <= rem { self.prefix.push_str(part); self.chars += n; } else { self.prefix.push_str(&part[..rem]); self.chars = MAX_BODY_CHARS; self.truncated = true; }
+        }
+    }
+
+    fn scan_win(&mut self) {
+        let hay = &self.win[..self.win_len];
+        for (i, _) in hay.iter().enumerate().filter(|&(_, &b)| matches!(b, b'7' | b'o' | 0xE8)) {
+            for (bit, m) in ALL_MARKERS.iter().enumerate() { if hay[i..].starts_with(m.as_bytes()) { self.found |= 1 << bit; } }
+        }
+    }
+}
+
+fn has_url_scheme(s: &str) -> bool {
+    let (b, mut i) = (s.as_bytes(), 0);
+    while let Some(p) = s[i..].find("://") {
+        let e = i + p;
+        if (e >= 4 && b[e - 4..e].eq_ignore_ascii_case(b"http")) || (e >= 5 && b[e - 5..e].eq_ignore_ascii_case(b"https")) { return true; }
+        i = e + 3;
+    }
+    false
+}
+
+fn redact_urls(prefix: &str) -> String {
+    let (mut out, mut seen_url, mut quote) = (String::with_capacity(prefix.len()), false, None);
+    for word in prefix.split(' ') {
+        if let Some(q) = quote { if word.as_bytes().ends_with(&[q]) { quote = None; } continue; }
+        let b = word.as_bytes();
+        let token = if has_url_scheme(word) {
+            seen_url = true;
+            if matches!(b.first(), Some(b'"' | b'\'')) && b.last() != b.first() { quote = b.first().copied(); }
+            "<url>"
+        } else if seen_url && b.iter().enumerate().any(|(j, &c)| matches!(c, b'?' | b'#' | b'=') && j + 1 < b.len()) {
+            if out.ends_with("<url>") || word.chars().count() < 5 { continue; }
+            "<url>"
+        } else { word };
+        if !out.is_empty() { out.push(' '); } out.push_str(token);
     }
     out
 }
@@ -346,173 +196,82 @@ fn strip_and_collapse(text: &str) -> String {
 mod tests {
     use super::*;
 
-    fn api(code: i64, message: &str) -> Error {
-        Error::Api {
-            code,
-            path: "/a".into(),
-            message: message.into(),
+    fn next(s: &mut u64) -> u64 {
+        *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let z = (*s ^ (*s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[test]
+    fn error_classification_algebra() {
+        let msgs = ["", "ok", "770004", "访问上限", "访问频繁", "违规内容", "object not found", "770004 违规内容", "object not found 770004"];
+        let classes = [RequestClass::List, RequestClass::Link, RequestClass::Mutate, RequestClass::Control];
+        for &m in &msgs {
+            let (perm, nf, th) = (m.contains("违规内容"), m.contains(NOT_FOUND_MARKER), THROTTLE_MARKERS.iter().any(|k| m.contains(k)));
+            for code in [200, 400, 401, 403, 404, 429, 500, 502] {
+                let e = Error::Api { code, path: "/a".into(), message: format!("{m} CANARY") };
+                assert!(!e.to_string().contains("CANARY") && e.is_blocked() == perm && e.is_retryable() == (code == 500 && !perm && !nf));
+                assert_eq!(e.kind(), if (code == 401 || code >= 500) && !perm { ErrorKind::Unavailable } else { ErrorKind::Upstream });
+                assert!(!e.is_blocked() || (!e.is_retryable() && e.kind() == ErrorKind::Upstream));
+                for c in classes { assert_eq!(e.signals_throttle(c), th || (c == RequestClass::Link && code == 500 && e.is_retryable())); }
+            }
+            for status in [200, 301, 400, 403, 404, 408, 429, 500, 501, 502, 504, 505, 506, 520] {
+                let e = Error::Http { status, path: "/a".into(), body: format!("{m} CANARY") };
+                assert!(!e.to_string().contains("CANARY") && e.is_blocked() == perm);
+                assert_eq!(e.is_retryable(), matches!(status, 408 | 429 | 500 | 502..=504 | 506..=599) && !perm && !nf);
+                assert_eq!(e.kind(), if perm { ErrorKind::Upstream } else { ErrorKind::Unavailable });
+                assert!(!e.is_blocked() || (!e.is_retryable() && e.kind() == ErrorKind::Upstream));
+                for c in classes { assert_eq!(e.signals_throttle(c), th || (c == RequestClass::Link && status >= 500 && e.is_retryable())); }
+            }
+        }
+        for e in [Error::NotFound { path: "/a".into() }, Error::Transport { path: "/a".into(), message: "x".into(), retryable: true },
+            Error::Transport { path: "/a".into(), message: "x".into(), retryable: false }, Error::Login { code: 401, message: "CANARY".into() },
+            Error::RateLimited, Error::Busy, Error::Incomplete { path: "/a".into(), got: 1, total: 2 },
+            Error::Protocol { path: "/a".into(), message: "x".into() }, Error::InvalidPath { path: "/a".into() }] {
+            assert!(!e.to_string().contains("CANARY") && !e.is_blocked() && (e.kind() == ErrorKind::NotFound) == matches!(e, Error::NotFound { .. }));
         }
     }
 
-    fn http(status: u16, body: &str) -> Error {
-        Error::Http {
-            status,
-            path: "/a".into(),
-            body: body.into(),
+    #[test]
+    fn clean_body_fuzz_and_invariants() {
+        for (raw, want) in [
+            (&b"  a \n\t b\x1b[2K  "[..], "a b [2K"), (b"<!DOCTYPE html><p>object <b>not\nfound</b></p>", "object not found"),
+            ("a<b: 违规内容".as_bytes(), "a<b: 违规内容"), (b"a<b: 770004 <p>ok</p>", "a<b: 770004 ok"),
+            (b"<!-- cut off 770004", "<!-- cut off 770004"), (b"<!-- hi <b> -->ok", "ok"),
+            ("访问<!-- x -->频繁".as_bytes(), "访问频繁"),
+            (b"failed: HTTPS://cdn.example/f?sig=secret gone", "failed: <url> gone"),
+            (b"failed: HTTPS://cdn.example/770004", "failed: <url> ... 770004"),
+        ] { assert_eq!(clean_body(raw), want); }
+        let spaced = clean_body(b"err https://cdn.example/my file?sig=CANARY_SEC gone");
+        assert!(!spaced.contains("CANARY_SEC") && !has_url_scheme(&spaced), "{spaced:?}");
+        assert_eq!((clean_body(&b"<a".repeat(32_000)).len(), clean_body(&b"<!--".repeat(16_000)).len()), (1024, 1024));
+        let mut late = vec![b'x'; 60_000]; late.extend_from_slice("<p>违规<i>内容</i></p>".as_bytes());
+        assert!(clean_body(&late).ends_with("... 违规内容") && clean_body("汉".repeat(1500).as_bytes()).chars().count() == 1024);
+
+        let mut seed = std::env::var("OPENLIST_TEST_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x5EED_0F11_5700_0001);
+        let pieces: &[&[u8]] = &[
+            b"ok ", b"\n\t\x00\x1b\x7f", b"<div class='x'>", b"</div>", b"<!-- c -->", b"<unclosed ", b"5 < 10 ",
+            b"\xff\xfe", b"\xe4\xb8", "\u{00a0}\u{0085}汉字".as_bytes(), b"Http://a.test/f?k=CANARY_SEC ",
+            b"HTTPS://a.test/my file?sig=CANARY_SEC ", b"\"https://a.test/my file?t=CANARY_SEC\" ", b"foo ",
+        ];
+        let splits: &[(&str, &[u8])] = &[
+            ("770004", b"770<b>004</b>"), ("访问上限", "访问<i>上限</i>".as_bytes()),
+            ("访问频繁", "访问<em>频繁</em>".as_bytes()), ("违规内容", "违规<span>内容</span>".as_bytes()),
+            (NOT_FOUND_MARKER, b"object\n <b>not\tfound</b>"),
+        ];
+        for case in 0..300 {
+            let (mut buf, mut expected) = (Vec::new(), Vec::new());
+            for _ in 0..=next(&mut seed) % 40 { buf.extend_from_slice(pieces[(next(&mut seed) as usize) % pieces.len()]); }
+            if next(&mut seed).is_multiple_of(4) { buf.resize(buf.len() + 1100 + (next(&mut seed) as usize) % 400, b'a'); }
+            if next(&mut seed).is_multiple_of(5) { buf.extend_from_slice(b" <!-- unclosed "); }
+            for &(m, raw) in splits {
+                if next(&mut seed).is_multiple_of(4) { buf.push(b' '); buf.extend_from_slice(raw); expected.push(m); }
+            }
+            let out = clean_body(&buf);
+            assert!(!out.chars().any(char::is_control) && !out.starts_with(' ') && !out.ends_with(' ') && !out.contains("  "), "case {case}: {out:?}");
+            assert!(!has_url_scheme(&out) && !out.contains("CANARY_SEC") && out.chars().count() <= MAX_BODY_CHARS + 64, "case {case}: {out:?}");
+            for m in expected { assert!(out.contains(m), "case {case}: missing {m:?} in {out:?}"); }
         }
-    }
-
-    #[test]
-    fn throttle_markers_count_for_every_class_and_bare_5xx_only_for_links() {
-        let marked = api(500, "failed get link: 770004 已达到当前访问上限");
-        let bare = api(500, "");
-        for class in RequestClass::ALL {
-            assert!(marked.signals_throttle(class), "{class:?}");
-            assert_eq!(
-                bare.signals_throttle(class),
-                class == RequestClass::Link,
-                "{class:?}"
-            );
-        }
-        assert!(!api(500, "object not found").signals_throttle(RequestClass::Link));
-        assert!(!api(403, "").signals_throttle(RequestClass::Link));
-        assert!(http(502, "").signals_throttle(RequestClass::Link));
-        assert!(!http(502, "").signals_throttle(RequestClass::List));
-        assert!(!http(404, "").signals_throttle(RequestClass::Link));
-        assert!(http(200, "访问频繁").signals_throttle(RequestClass::List));
-    }
-
-    #[test]
-    fn only_transient_failures_are_retried() {
-        assert!(api(500, "upstream overloaded").is_retryable());
-        assert!(!api(500, "failed get objs: object not found").is_retryable());
-        assert!(!api(500, "违规内容").is_retryable());
-        assert!(!api(403, "Refresh without permission").is_retryable());
-        assert!(!api(401, "token is expired").is_retryable());
-        for status in [408, 429, 500, 502, 503, 504, 507, 520] {
-            assert!(http(status, "").is_retryable(), "{status}");
-        }
-        for status in [301, 400, 403, 404, 501, 505] {
-            assert!(!http(status, "").is_retryable(), "{status}");
-        }
-        assert!(!http(500, "failed link: object not found").is_retryable());
-    }
-
-    #[test]
-    fn non_500_api_codes_combined_markers_and_login_display() {
-        let api_502 = api(502, "bad gateway");
-        assert_eq!(api_502.kind(), ErrorKind::Unavailable);
-        assert!(!api_502.is_retryable());
-        assert!(!api_502.signals_throttle(RequestClass::Link));
-
-        let blocked_500 = http(500, "违规内容");
-        assert!(blocked_500.is_blocked());
-        assert!(!blocked_500.is_retryable());
-        assert!(!blocked_500.signals_throttle(RequestClass::Link));
-
-        let login = Error::Login {
-            code: 401,
-            message: "token=secret".into(),
-        };
-        assert!(!login.to_string().contains("secret"));
-    }
-
-    #[test]
-    fn blocked_content_is_recognized_in_messages_and_bodies() {
-        assert!(api(500, "failed get link: 违规内容").is_blocked());
-        assert!(http(403, "<p>违规内容</p>").is_blocked());
-        assert!(!http(500, "upstream overloaded").is_blocked());
-        assert!(!Error::RateLimited.is_blocked());
-    }
-
-    #[test]
-    fn kinds_separate_missing_from_unavailable() {
-        assert_eq!(
-            Error::NotFound { path: "/a".into() }.kind(),
-            ErrorKind::NotFound
-        );
-        assert_eq!(api(500, "").kind(), ErrorKind::Unavailable);
-        assert_eq!(api(401, "").kind(), ErrorKind::Unavailable);
-        assert_eq!(api(403, "").kind(), ErrorKind::Upstream);
-        assert_eq!(api(500, "违规内容").kind(), ErrorKind::Upstream);
-        assert_eq!(Error::RateLimited.kind(), ErrorKind::Unavailable);
-        let incomplete = Error::Incomplete {
-            path: "/a".into(),
-            got: 1,
-            total: 2,
-        };
-        assert_eq!(incomplete.kind(), ErrorKind::Unavailable);
-    }
-
-    #[test]
-    fn display_never_contains_the_body() {
-        let error = http(500, "token=secret");
-        assert!(!error.to_string().contains("secret"));
-        let error = api(500, "https://cdn.example/signed?k=secret");
-        assert!(!error.to_string().contains("secret"));
-    }
-
-    #[test]
-    fn clean_body_collapses_whitespace_and_controls() {
-        assert_eq!(clean_body(b"  a \n\t b\x1b[2K  "), "a b [2K");
-        assert_eq!(clean_body(&[b'x'; 5000]).len(), 1024);
-        let mut page = vec![b'x'; 5000];
-        page.extend_from_slice(b" failed link: object not found");
-        assert!(clean_body(&page).ends_with("... object not found"));
-        assert!(!http(500, &clean_body(&page)).is_retryable());
-        assert_eq!(
-            clean_body(b"failed: https://cdn.example/f?sig=secret gone"),
-            "failed: <url> gone"
-        );
-    }
-
-    #[test]
-    fn clean_body_strips_markup_around_markers() {
-        let page = b"<!DOCTYPE html>\n<html><body>\n<h1>500</h1>\n\
-            <p>failed link: object <b>not found</b></p>\n</body></html>";
-        let cleaned = clean_body(page);
-        assert_eq!(cleaned, "500 failed link: object not found");
-        assert!(!http(500, &cleaned).is_retryable());
-        let mut long = vec![b'x'; 5000];
-        long.extend_from_slice(b"<p>\xe8\xbf\x9d\xe8\xa7\x84<i>\xe5\x86\x85\xe5\xae\xb9</i></p>");
-        assert!(http(403, &clean_body(&long)).is_blocked());
-        assert_eq!(clean_body(b"size 5 < 10"), "size 5 < 10");
-        // Padding and a line break inside the marker, past the cut.
-        let mut padded = vec![b' '; 2000];
-        padded.extend_from_slice(b"<p>object\nnot found</p>");
-        assert_eq!(clean_body(&padded), "object not found");
-        let mut long = vec![b'x'; 2000];
-        long.extend_from_slice(b"\n<p>failed link: object\n  not found</p>");
-        assert!(!http(500, &clean_body(&long)).is_retryable());
-    }
-
-    #[test]
-    fn clean_body_keeps_unclosed_angle_brackets_and_redacts_urls_case_insensitively() {
-        let unclosed_blocked = clean_body("a<b: 违规内容".as_bytes());
-        assert_eq!(unclosed_blocked, "a<b: 违规内容");
-        assert!(http(403, &unclosed_blocked).is_blocked());
-
-        let unclosed_throttle = clean_body(b"<open 770004");
-        assert_eq!(unclosed_throttle, "<open 770004");
-        assert!(http(500, &unclosed_throttle).signals_throttle(RequestClass::List));
-
-        let unclosed_before_tag = clean_body(b"a<b: 770004 <p>ok</p>");
-        assert_eq!(unclosed_before_tag, "a<b: 770004 ok");
-
-        let unclosed_comment = clean_body(b"<!-- cut off 770004");
-        assert_eq!(unclosed_comment, "<!-- cut off 770004");
-        assert_eq!(clean_body(b"<!-- hi <b> -->ok"), "ok");
-
-        assert_eq!(
-            clean_body(b"failed: HTTPS://cdn.example/f?sig=secret gone"),
-            "failed: <url> gone"
-        );
-        assert_eq!(
-            clean_body(b"failed: Http://cdn.example/f?sig=secret"),
-            "failed: <url>"
-        );
-        // A marker inside a redacted URL is still preserved.
-        let url_with_marker = clean_body(b"failed: HTTPS://cdn.example/770004");
-        assert_eq!(url_with_marker, "failed: <url> ... 770004");
     }
 }

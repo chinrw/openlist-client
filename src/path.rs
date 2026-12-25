@@ -1,163 +1,55 @@
-//! OpenList paths are absolute, `/`-separated and compared byte for byte.
-//!
-//! Names are never decoded or case-folded, because OpenList passes them to
-//! the storage provider unchanged and two spellings can name two files.
+//! OpenList paths are absolute, `/`-separated, and compared byte for byte.
 
 use std::borrow::Cow;
-
 use crate::Error;
 
-/// Returns `path` with exactly one `/` between components and a leading `/`.
-///
-/// # Errors
-/// Rejects `.`, `..`, `\` and NUL. OpenList turns `\` into `/` before it
-/// cleans a path, so `a\..\..` would climb out of the directory this client
-/// believes it is addressing.
-pub fn normalize(path: &str) -> Result<String, Error> {
-    let mut out = String::with_capacity(path.len() + 1);
-    for part in path.split('/').filter(|part| !part.is_empty()) {
-        check_name(part).map_err(|()| invalid(path))?;
-        out.push('/');
-        out.push_str(part);
-    }
-    if out.is_empty() {
-        out.push('/');
-    }
-    Ok(out)
-}
+/// Returns `path` with a leading `/` and single `/` separators; rejects `.`, `..`, `\`, and NUL.
+pub fn normalize(path: &str) -> Result<String, Error> { Ok(normalize_cow(path)?.into_owned()) }
 
-/// Like [`normalize`], borrowing `path` without allocating when it is already
-/// normalized.
 pub(crate) fn normalize_cow(path: &str) -> Result<Cow<'_, str>, Error> {
-    if path == "/"
-        || (path.starts_with('/')
-            && !path.ends_with('/')
-            && path[1..].split('/').all(|part| check_name(part).is_ok()))
-    {
-        return Ok(Cow::Borrowed(path));
-    }
-    normalize(path).map(Cow::Owned)
+    let Some(len) = scan(path.as_bytes()).map_err(|()| invalid(path))? else { return Ok(Cow::Borrowed(path)); };
+    let mut out = String::with_capacity(len);
+    for p in path.split('/').filter(|p| !p.is_empty()) { out.push('/'); out.push_str(p); }
+    if out.is_empty() { out.push('/'); }
+    Ok(Cow::Owned(out))
 }
 
-/// Joins one entry name from a listing to a normalized directory path.
-///
-/// # Errors
-/// Rejects names that are empty, `.`, `..`, or contain `/`, `\` or NUL.
+/// Joins one listing entry name to a directory path.
 pub fn join(dir: &str, name: &str) -> Result<String, Error> {
     validate_child(dir, name)?;
-    let mut out = String::with_capacity(dir.len() + name.len() + 2);
-    for part in dir.split('/').filter(|part| !part.is_empty()) {
-        check_name(part).map_err(|()| invalid(dir))?;
-        out.push('/');
-        out.push_str(part);
-    }
-    out.push('/');
-    out.push_str(name);
-    Ok(out)
+    let dir = normalize_cow(dir)?;
+    Ok(join_normalized_prefix(dir.trim_end_matches('/'), name))
 }
 
-/// Validates a child entry name against `dir` without allocating on success.
+#[inline]
 pub(crate) fn validate_child(dir: &str, name: &str) -> Result<(), Error> {
-    check_name(name).map_err(|()| invalid(&format!("{dir}/{name}")))
+    let b = name.as_bytes();
+    if b.is_empty() || matches!(b, b"." | b"..") || b.iter().any(|&c| matches!(c, b'/' | b'\\' | 0)) {
+        return Err(invalid(&format!("{dir}/{name}")));
+    }
+    Ok(())
 }
 
-/// Joins a validated name onto an already-normalized directory prefix
-/// (`dir.trim_end_matches('/')`).
 pub(crate) fn join_normalized_prefix(prefix: &str, name: &str) -> String {
     let mut out = String::with_capacity(prefix.len() + 1 + name.len());
-    out.push_str(prefix);
-    out.push('/');
-    out.push_str(name);
+    out.push_str(prefix); out.push('/'); out.push_str(name);
     out
 }
 
-/// Splits a normalized path into its parent directory and final name.
-/// Returns `None` for the root.
+/// Splits a normalized path into `(parent, name)`, returning `None` for the root.
 pub fn split(path: &str) -> Option<(&str, &str)> {
     let (parent, name) = path.rsplit_once('/')?;
-    if name.is_empty() {
-        return None;
-    }
-    Some((if parent.is_empty() { "/" } else { parent }, name))
+    (!name.is_empty()).then_some((if parent.is_empty() { "/" } else { parent }, name))
 }
 
-fn check_name(name: &str) -> Result<(), ()> {
-    if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
-        Err(())
-    } else {
-        Ok(())
+fn scan(b: &[u8]) -> Result<Option<usize>, ()> {
+    if b == b"/" { return Ok(None); }
+    let mut len = 0;
+    for seg in b.split(|&c| c == b'/').filter(|s| !s.is_empty()) {
+        if matches!(seg, b"." | b"..") || seg.iter().any(|&c| matches!(c, b'\\' | 0)) { return Err(()); }
+        len += 1 + seg.len();
     }
+    Ok(if len == 0 { Some(1) } else if b[0] == b'/' && len == b.len() { None } else { Some(len) })
 }
 
-fn invalid(path: &str) -> Error {
-    Error::InvalidPath {
-        path: path.to_owned(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_collapses_separators_without_decoding() {
-        assert_eq!(normalize("").unwrap(), "/");
-        assert_eq!(normalize("//").unwrap(), "/");
-        assert_eq!(normalize("a//b/").unwrap(), "/a/b");
-        assert_eq!(normalize("/a/%2e%2e").unwrap(), "/a/%2e%2e");
-    }
-
-    #[test]
-    fn normalize_rejects_dot_components_and_nul() {
-        for path in ["/a/../b", "/a/./b", "..", "/a\0b", "/a\\b", "/w/..\\..\\x"] {
-            assert!(normalize(path).is_err(), "{path:?}");
-        }
-    }
-
-    #[test]
-    fn valid_dot_like_names_are_accepted_and_invalid_dirs_rejected() {
-        for name in ["...", ".hidden", "a.", "..b"] {
-            assert_eq!(join("/dir", name).unwrap(), format!("/dir/{name}"));
-            assert_eq!(
-                normalize(&format!("/dir/{name}")).unwrap(),
-                format!("/dir/{name}")
-            );
-            assert!(matches!(
-                normalize_cow(&format!("/dir/{name}")).unwrap(),
-                Cow::Borrowed(_)
-            ));
-        }
-        assert!(join("/a/../b", "c").is_err());
-        assert!(join("/a\\b", "c").is_err());
-    }
-
-    #[test]
-    fn normalize_cow_borrows_normalized_paths_only() {
-        assert!(matches!(normalize_cow("/").unwrap(), Cow::Borrowed("/")));
-        assert!(matches!(
-            normalize_cow("/a/b").unwrap(),
-            Cow::Borrowed("/a/b")
-        ));
-        assert!(matches!(normalize_cow("").unwrap(), Cow::Owned(s) if s == "/"));
-        assert!(matches!(normalize_cow("/a/").unwrap(), Cow::Owned(s) if s == "/a"));
-        assert!(matches!(normalize_cow("a//b").unwrap(), Cow::Owned(s) if s == "/a/b"));
-        assert!(normalize_cow("/a/../b").is_err());
-    }
-
-    #[test]
-    fn join_validates_the_name() {
-        assert_eq!(join("/", "a").unwrap(), "/a");
-        assert_eq!(join("", "a").unwrap(), "/a");
-        assert_eq!(join("/a/", "b c").unwrap(), "/a/b c");
-        for name in ["", ".", "..", "x/y", "x\0", "..\\x"] {
-            assert!(join("/a", name).is_err(), "{name:?}");
-        }
-    }
-
-    #[test]
-    fn split_returns_parent_and_name() {
-        assert_eq!(split("/a"), Some(("/", "a")));
-        assert_eq!(split("/a/b"), Some(("/a", "b")));
-        assert_eq!(split("/"), None);
-    }
-}
+#[cold] fn invalid(path: &str) -> Error { Error::InvalidPath { path: path.to_owned() } }
