@@ -34,7 +34,7 @@ impl WaitBudget {
 pub struct Limits {
     /// Current link requests per second.
     pub link_rate: f64,
-    /// Current `fs/remove` requests per second.
+    /// Current mutation requests per second.
     pub mutate_rate: f64,
     /// Current listings allowed in flight.
     pub list_window: usize,

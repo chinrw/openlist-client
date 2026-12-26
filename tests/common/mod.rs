@@ -217,6 +217,9 @@ async fn dispatch(
             ("put", p.decode_utf8().unwrap().into_owned(), true)
         }
         (&Method::POST, "/api/fs/remove") => ("remove", sf("dir"), true),
+        (&Method::POST, "/api/fs/mkdir") => ("mkdir", sf("path"), true),
+        (&Method::POST, "/api/fs/move") => ("move", sf("src_dir"), true),
+        (&Method::POST, "/api/fs/rename") => ("rename", sf("path"), true),
         (&Method::GET, p) if p.starts_with("/files/") => ("file", p[6..].into(), false),
         (&Method::GET, p) if p.starts_with("/d/") => ("d", p[2..].into(), false),
         (&Method::GET, p) if p.starts_with("/raw/") => ("raw", p[4..].into(), false),
@@ -307,6 +310,82 @@ async fn dispatch(
             for n in &ns {
                 let (r, p) = (format!("{b}/{n}"), format!("{b}/{n}/"));
                 s.tree.retain(|k, _| k != &r && !k.starts_with(&p));
+            }
+            env(200, "ok", Value::Null)
+        }
+        "mkdir" => {
+            let parent = if par.is_empty() { "/" } else { par };
+            let Some(es) = s.tree.get_mut(parent) else {
+                return nf();
+            };
+            if !es.iter().any(|e| e["name"] == nm) {
+                es.push(ent(nm, true, 0));
+            }
+            s.tree.entry(key).or_default();
+            env(200, "ok", Value::Null)
+        }
+        "move" => {
+            let dst = sf("dst_dir");
+            let ns: Vec<String> = serde_json::from_value(v["names"].clone()).unwrap();
+            if !s.tree.contains_key(&key) || !s.tree.contains_key(&dst) {
+                return nf();
+            }
+            let mut moved = Vec::new();
+            if let Some(es) = s.tree.get_mut(&key) {
+                for n in &ns {
+                    if let Some(pos) = es.iter().position(|e| e["name"] == *n) {
+                        moved.push(es.remove(pos));
+                    }
+                }
+            }
+            if moved.len() != ns.len() {
+                return nf();
+            }
+            s.tree.get_mut(&dst).unwrap().extend(moved);
+            let sb = key.trim_end_matches('/').to_owned();
+            let db = dst.trim_end_matches('/').to_owned();
+            for n in &ns {
+                let (old_r, old_p) = (format!("{sb}/{n}"), format!("{sb}/{n}/"));
+                let new_r = format!("{db}/{n}");
+                let reloc: Vec<_> = s
+                    .tree
+                    .keys()
+                    .filter(|k| *k == &old_r || k.starts_with(&old_p))
+                    .cloned()
+                    .collect();
+                for k in reloc {
+                    if let Some(val) = s.tree.remove(&k) {
+                        let new_k = format!("{new_r}{}", &k[old_r.len()..]);
+                        s.tree.insert(new_k, val);
+                    }
+                }
+            }
+            env(200, "ok", Value::Null)
+        }
+        "rename" => {
+            let new_name = sf("name");
+            let parent = if par.is_empty() { "/" } else { par };
+            let Some(es) = s.tree.get_mut(parent) else {
+                return nf();
+            };
+            let Some(item) = es.iter_mut().find(|e| e["name"] == nm) else {
+                return nf();
+            };
+            item["name"] = json!(new_name);
+            let pb = parent.trim_end_matches('/').to_owned();
+            let (old_r, old_p, new_r) =
+                (key.clone(), format!("{key}/"), format!("{pb}/{new_name}"));
+            let reloc: Vec<_> = s
+                .tree
+                .keys()
+                .filter(|k| *k == &old_r || k.starts_with(&old_p))
+                .cloned()
+                .collect();
+            for k in reloc {
+                if let Some(val) = s.tree.remove(&k) {
+                    let new_k = format!("{new_r}{}", &k[old_r.len()..]);
+                    s.tree.insert(new_k, val);
+                }
             }
             env(200, "ok", Value::Null)
         }

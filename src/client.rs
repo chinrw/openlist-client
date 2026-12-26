@@ -4,12 +4,12 @@ use crate::cache::Cache;
 use crate::error::{NOT_FOUND_MARKER, clean_body, error_prefix};
 use crate::transfer::{TransferEngine, local_target, requested_pause};
 use crate::types::{
-    Envelope, ListRequest, LoginData, LoginRequest, PathRequest, RemoveRequest, WireFileInfo,
-    WireLink, WireListing,
+    Envelope, ListRequest, LoginData, LoginRequest, MkdirRequest, MoveRequest, PathRequest,
+    RemoveRequest, RenameRequest, WireFileInfo, WireLink, WireListing, parse_move_outcome,
 };
 use crate::{
-    Auth, Config, ConfigError, Entry, Error, FileInfo, Link, Listing, PartialWalk, Transfer,
-    WalkEntry, path,
+    Auth, Config, ConfigError, Entry, Error, FileInfo, Link, Listing, MoveOutcome, PartialWalk,
+    Transfer, WalkEntry, path,
 };
 use bytes::Bytes;
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -25,13 +25,16 @@ use tracing::{debug, warn};
 use url::Url;
 
 const DEFAULT_UA: &str = concat!("openlist-client/", env!("CARGO_PKG_VERSION"));
-const EPS: [&str; 6] = [
+const EPS: [&str; 9] = [
     "api/fs/list",
     "api/fs/get",
     "api/fs/link",
     "api/fs/put",
     "api/fs/remove",
     "api/auth/login",
+    "api/fs/mkdir",
+    "api/fs/move",
+    "api/fs/rename",
 ];
 
 #[derive(Default)]
@@ -105,7 +108,7 @@ enum TokenStore {
 }
 struct Inner {
     cfg: Config,
-    eps: [Url; 6],
+    eps: [Url; 9],
     api: reqwest::Client,
     xfer: TransferEngine,
     adm: Arc<Admission>,
@@ -351,6 +354,126 @@ impl Client {
                 &d,
                 false,
                 &RemoveRequest { dir: &d, names },
+            )
+            .await
+            .map(drop)
+    }
+    /// Creates a directory at `path` with one `fs/mkdir` call.
+    ///
+    /// Shares the mutation budget (`mutate_rate`) with [`Client::remove`] and
+    /// is never retried after sending (except once on an expired envelope-401
+    /// token with password auth). Cached listings for `path` and all ancestor
+    /// directories up to `"/"` are dropped on completion or cancellation.
+    ///
+    /// Business errors containing `object not found` remain [`Error::Api`]
+    /// rather than becoming [`Error::NotFound`], because the missing component
+    /// is ambiguous.
+    pub async fn mkdir(&self, p: &str) -> Result<(), Error> {
+        let p = path::normalize_cow(p)?;
+        let (dir, name) = path::split(&p).ok_or_else(|| Error::InvalidPath {
+            path: p.as_ref().into(),
+        })?;
+        let _inv_anc = InvalidateAncestors(&self.inner, dir);
+        let _inv = InvalidateOnDrop(&self.inner, dir, std::slice::from_ref(&name));
+        self.inner
+            .post::<_, serde::de::IgnoredAny>(
+                RequestClass::Mutate,
+                6,
+                &p,
+                false,
+                &MkdirRequest { path: &p },
+            )
+            .await
+            .map(drop)
+    }
+    /// Moves `names` from `src_dir` into `dst_dir` with one `fs/move` call.
+    ///
+    /// Shares the mutation budget (`mutate_rate`) with [`Client::remove`] and
+    /// is never retried after sending (except once on an expired envelope-401
+    /// token with password auth). Returns [`MoveOutcome::Immediate`] when
+    /// OpenList completes the move synchronously, or [`MoveOutcome::Queued`]
+    /// when OpenList enqueues background tasks.
+    ///
+    /// Calling with an empty `names` slice or `src_dir == dst_dir` (after path
+    /// normalization and entry-name validation) is a client-side no-op that
+    /// sends no request and proves neither existence nor permissions.
+    ///
+    /// Business errors containing `object not found` remain [`Error::Api`]
+    /// rather than becoming [`Error::NotFound`], because whether the source,
+    /// destination, or an upstream lookup failed is ambiguous.
+    pub async fn move_entries(
+        &self,
+        src_dir: &str,
+        dst_dir: &str,
+        names: &[String],
+    ) -> Result<MoveOutcome, Error> {
+        let (src, dst) = (path::normalize_cow(src_dir)?, path::normalize_cow(dst_dir)?);
+        let mut seen = HashSet::<&str, BuildHasherDefault<Fx>>::with_capacity_and_hasher(
+            names.len(),
+            Default::default(),
+        );
+        for n in names {
+            path::validate_child(&src, n)?;
+            let target = path::join(&src, n)?;
+            if !seen.insert(n.as_str()) {
+                return Err(Error::InvalidPath { path: target });
+            }
+            if src != dst && is_self_or_descendant(&dst, &target) {
+                return Err(Error::InvalidPath {
+                    path: dst.into_owned(),
+                });
+            }
+        }
+        if names.is_empty() || src == dst {
+            return Ok(MoveOutcome::Immediate);
+        }
+        let _inv_src = InvalidateOnDrop(&self.inner, &src, names);
+        let _inv_dst = InvalidateOnDrop(&self.inner, &dst, names);
+        let data: serde_json::Value = self
+            .inner
+            .post(
+                RequestClass::Mutate,
+                7,
+                &src,
+                false,
+                &MoveRequest {
+                    src_dir: &src,
+                    dst_dir: &dst,
+                    names,
+                },
+            )
+            .await?;
+        parse_move_outcome(&src, data)
+    }
+    /// Renames the entry at `path` to `name` within the same parent directory
+    /// with one `fs/rename` call.
+    ///
+    /// Shares the mutation budget (`mutate_rate`) with [`Client::remove`] and
+    /// is never retried after sending (except once on an expired envelope-401
+    /// token with password auth). Calling with `name` equal to the existing
+    /// basename is a client-side no-op that sends no request and proves neither
+    /// existence nor permissions.
+    ///
+    /// Business errors containing `object not found` remain [`Error::Api`]
+    /// rather than becoming [`Error::NotFound`].
+    pub async fn rename(&self, p: &str, name: &str) -> Result<(), Error> {
+        let p = path::normalize_cow(p)?;
+        let (dir, old) = path::split(&p).ok_or_else(|| Error::InvalidPath {
+            path: p.as_ref().into(),
+        })?;
+        path::validate_child(dir, name)?;
+        if old == name {
+            return Ok(());
+        }
+        let names = [old, name];
+        let _inv = InvalidateOnDrop(&self.inner, dir, &names);
+        self.inner
+            .post::<_, serde::de::IgnoredAny>(
+                RequestClass::Mutate,
+                8,
+                &p,
+                false,
+                &RenameRequest { path: &p, name },
             )
             .await
             .map(drop)
@@ -608,6 +731,22 @@ impl<S: AsRef<str>> Drop for InvalidateOnDrop<'_, S> {
         self.0.links.invalidate_children(None, pfx, self.2);
     }
 }
+struct InvalidateAncestors<'a>(&'a Inner, &'a str);
+impl Drop for InvalidateAncestors<'_> {
+    fn drop(&mut self) {
+        let mut cur = self.1;
+        while let Some((par, _)) = path::split(cur) {
+            self.0.lists.invalidate(par);
+            cur = par;
+        }
+    }
+}
+fn is_self_or_descendant(candidate: &str, target: &str) -> bool {
+    candidate == target
+        || candidate
+            .strip_prefix(target)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
 
 impl Inner {
     async fn open_one(
@@ -734,7 +873,10 @@ impl Inner {
         };
         loop {
             let (tok, tg) = self.token(&mut b).await?;
-            let e = match self.exchange(c, p, to, tok.as_ref(), &mk, &mut b).await {
+            let e = match self
+                .exchange(c, p, to, ep < 6, tok.as_ref(), &mk, &mut b)
+                .await
+            {
                 Ok(v) => {
                     self.adm.on_success(c);
                     return Ok(v);
@@ -838,6 +980,7 @@ impl Inner {
                     RequestClass::Control,
                     "/",
                     self.cfg.request_timeout,
+                    true,
                     None,
                     &mk,
                     b,
@@ -868,11 +1011,13 @@ impl Inner {
         (s.0, s.1) = (Some(val.clone()), s.1 + 1);
         Ok((val, s.1))
     }
+    #[allow(clippy::too_many_arguments)]
     async fn exchange<T: DeserializeOwned>(
         &self,
         c: RequestClass,
         p: &str,
         to: Duration,
+        map_not_found: bool,
         tok: Option<&HeaderValue>,
         mk: &impl Fn() -> reqwest::RequestBuilder,
         b: &mut WaitBudget,
@@ -934,7 +1079,7 @@ impl Inner {
         }
         if env.code != 200 {
             let m = clean_body(env.message.as_bytes());
-            return Err(if m.contains(NOT_FOUND_MARKER) {
+            return Err(if map_not_found && m.contains(NOT_FOUND_MARKER) {
                 Error::NotFound { path: p.into() }
             } else {
                 Error::Api {
