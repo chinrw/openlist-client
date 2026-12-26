@@ -73,9 +73,13 @@ client at services on its own machine. Private LAN addresses are allowed. Set
 `Config::local_links` if a provider really runs on the same machine under
 another name.
 
-`Client::remove` deletes entries with `fs/remove`. It is paced on its own
-budget (`mutate_rate`) and never retried, because a timeout leaves the outcome
-unknown.
+`Client::remove`, `Client::mkdir`, `Client::move_entries`, and `Client::rename`
+call `fs/remove`, `fs/mkdir`, `fs/move`, and `fs/rename`. All mutations share
+the `mutate_rate` budget and are never retried after sending (except once on an
+expired token with password auth), because a timeout leaves the outcome
+unknown. `Client::move_entries` returns `MoveOutcome::Immediate` for
+synchronous moves or `MoveOutcome::Queued` when OpenList enqueues background
+tasks.
 
 ## Development
 

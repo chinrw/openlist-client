@@ -45,6 +45,19 @@ pub struct WalkEntry {
     pub path: String,
     pub entry: Entry,
 }
+/// How OpenList accepted a [`crate::Client::move_entries`] call.
+///
+/// Same-storage native moves normally complete before the request returns
+/// (`Immediate`). Cross-storage moves, or storages without a native move,
+/// are accepted as background tasks (`Queued`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveOutcome {
+    /// OpenList reported the move finished before returning.
+    Immediate,
+    /// OpenList accepted the move as background tasks; entries may still be
+    /// moving when this call returns.
+    Queued { task_ids: Vec<String> },
+}
 #[derive(Debug, Default)]
 pub struct PartialWalk {
     pub entries: Vec<WalkEntry>,
@@ -206,6 +219,53 @@ pub(crate) struct PathRequest<'a> {
 pub(crate) struct RemoveRequest<'a> {
     pub dir: &'a str,
     pub names: &'a [String],
+}
+#[derive(Serialize)]
+pub(crate) struct MkdirRequest<'a> {
+    pub path: &'a str,
+}
+#[derive(Serialize)]
+pub(crate) struct MoveRequest<'a> {
+    pub src_dir: &'a str,
+    pub dst_dir: &'a str,
+    pub names: &'a [String],
+}
+#[derive(Serialize)]
+pub(crate) struct RenameRequest<'a> {
+    pub path: &'a str,
+    pub name: &'a str,
+}
+pub(crate) fn parse_move_outcome(
+    path: &str,
+    data: serde_json::Value,
+) -> Result<MoveOutcome, Error> {
+    match data {
+        serde_json::Value::Null | serde_json::Value::String(_) => Ok(MoveOutcome::Immediate),
+        serde_json::Value::Object(map) => match map.get("tasks") {
+            None | Some(serde_json::Value::Null) => Ok(MoveOutcome::Immediate),
+            Some(serde_json::Value::Array(tasks)) if tasks.is_empty() => Ok(MoveOutcome::Immediate),
+            Some(serde_json::Value::Array(tasks)) => {
+                let mut task_ids = Vec::with_capacity(tasks.len());
+                for task in tasks {
+                    let Some(id) = task
+                        .as_object()
+                        .and_then(|obj| obj.get("id"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    else {
+                        return Err(Error::protocol(path, "malformed task in fs/move response"));
+                    };
+                    task_ids.push(id.to_owned());
+                }
+                Ok(MoveOutcome::Queued { task_ids })
+            }
+            Some(_) => Err(Error::protocol(
+                path,
+                "malformed tasks field in fs/move response",
+            )),
+        },
+        _ => Err(Error::protocol(path, "unexpected fs/move response data")),
+    }
 }
 #[derive(Serialize)]
 pub(crate) struct LoginRequest<'a> {
@@ -522,6 +582,51 @@ mod tests {
                         l.expires_at.unwrap() >= now
                     }
             );
+        }
+    }
+    #[test]
+    fn move_outcome_distinguishes_immediate_queued_and_malformed() {
+        assert_eq!(
+            parse_move_outcome("/a", serde_json::Value::Null).unwrap(),
+            MoveOutcome::Immediate
+        );
+        assert_eq!(
+            parse_move_outcome("/a", serde_json::json!({"message": "ok"})).unwrap(),
+            MoveOutcome::Immediate
+        );
+        assert_eq!(
+            parse_move_outcome("/a", serde_json::json!({"tasks": []})).unwrap(),
+            MoveOutcome::Immediate
+        );
+        assert_eq!(
+            parse_move_outcome("/a", serde_json::json!({"tasks": null})).unwrap(),
+            MoveOutcome::Immediate
+        );
+        assert_eq!(
+            parse_move_outcome("/a", serde_json::json!("done")).unwrap(),
+            MoveOutcome::Immediate
+        );
+        assert_eq!(
+            parse_move_outcome(
+                "/a",
+                serde_json::json!({"tasks": [{"id": "t-1", "state": 0}, {"id": "t-2"}]})
+            )
+            .unwrap(),
+            MoveOutcome::Queued {
+                task_ids: vec!["t-1".into(), "t-2".into()],
+            }
+        );
+        for bad in [
+            serde_json::json!({"tasks": "not-an-array"}),
+            serde_json::json!({"tasks": [{}]}),
+            serde_json::json!({"tasks": [{"id": ""}]}),
+            serde_json::json!(42),
+            serde_json::json!([1, 2]),
+        ] {
+            assert!(matches!(
+                parse_move_outcome("/a", bad),
+                Err(Error::Protocol { .. })
+            ));
         }
     }
 }
